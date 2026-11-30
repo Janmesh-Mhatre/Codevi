@@ -62,10 +62,16 @@ function toPlainValue(value: CValue, memory?: MemoryModel): ExecutionValue {
   }
   if (value.kind === "array") {
     const slotValues = memory ? memory.stackArraySlotValues(value.baseAddress) : [];
+    const elemTypeStr =
+      typeof value.elementType === "string"
+        ? value.elementType
+        : value.elementType.kind === "struct"
+          ? `struct ${value.elementType.name}`
+          : formatPointerType(value.elementType.pointee);
     const typeStr =
       value.dimensions && value.dimensions.length > 1
-        ? `${value.elementType}${value.dimensions.map((d) => `[${d}]`).join("")}`
-        : `${value.elementType}[${value.length}]`;
+        ? `${elemTypeStr}${value.dimensions.map((d) => `[${d}]`).join("")}`
+        : `${elemTypeStr}[${value.length}]`;
     return {
       kind: "array",
       type: typeStr,

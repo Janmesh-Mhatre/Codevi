@@ -52,7 +52,7 @@ export interface CPointerValue {
  * produces a pointer to its first element (array-to-pointer decay). */
 export interface CArrayValue {
   kind: "array";
-  elementType: CType;
+  elementType: CType | CPointerType | CStructPointee;
   /** Base address — slot 0 of the array's contiguous storage. */
   baseAddress: Address;
   length: number;
@@ -82,7 +82,7 @@ export function pointerValue(pointee: CType | CPointerType | CStructPointee, tar
   return { kind: "pointer", pointerType: { kind: "pointer", pointee }, target, dimensions };
 }
 
-export function arrayValue(elementType: CType, baseAddress: Address, length: number, dimensions?: number[]): CArrayValue {
+export function arrayValue(elementType: CType | CPointerType | CStructPointee, baseAddress: Address, length: number, dimensions?: number[]): CArrayValue {
   return { kind: "array", elementType, baseAddress, length, dimensions };
 }
 
