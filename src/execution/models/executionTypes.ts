@@ -1,5 +1,6 @@
 import type { ScanfSpecifier } from "../../stdlib/stdio";
 import type { Address } from "../../memory/memory";
+import type { StructDefinition } from "../../interpreter/types";
 
 export type ExecutionStatus = "idle" | "preparing" | "running" | "paused" | "waiting-for-input" | "completed" | "error";
 
@@ -50,6 +51,8 @@ export interface StackFrame {
   addresses: Record<string, Address>;
   /** True for exactly the topmost (currently executing/paused-at) frame. */
   isActive: boolean;
+  /** P0.5D: names of stack variables that are struct instances (not pointers). */
+  structVarNames?: string[];
 }
 
 /** Plain-data snapshot of one heap allocation, active or freed — new in
@@ -98,6 +101,12 @@ export interface ExecutionStep {
   globals?: Record<string, ExecutionValue>;
   /** Global variables storage addresses. */
   globalAddresses?: Record<string, Address>;
+  /** P0.5D: struct definitions visible in the current scope. */
+  structDefs?: Record<string, StructDefinition>;
+  /** P0.5D: names of global variables that are struct instances. */
+  globalStructVarNames?: string[];
+  /** P0.5D: per-allocation slot initialization flags keyed by formatted base address (e.g. "S001"). */
+  initializedSlots?: Record<string, boolean[]>;
 }
 
 /** Phase 6: one pointer’s relationship to its target. */

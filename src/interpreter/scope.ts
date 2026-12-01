@@ -91,6 +91,22 @@ export class Scope {
     return this.structVarNames.has(name) || (this.parent?.isStructVarName(name) ?? false);
   }
 
+  /** P0.5D: returns all struct instance variable names in this scope chain. */
+  getStructVarNames(): string[] {
+    const names = new Set<string>(this.parent?.getStructVarNames() ?? []);
+    for (const name of this.structVarNames) names.add(name);
+    return [...names];
+  }
+
+  /** P0.5D: returns all struct definitions in this scope chain. */
+  getAllStructDefs(): Record<string, StructDefinition> {
+    const defs: Record<string, StructDefinition> = this.parent ? this.parent.getAllStructDefs() : {};
+    for (const [k, v] of this.structDefs) {
+      defs[k] = v;
+    }
+    return defs;
+  }
+
   lookupAddress(name: string): Address | undefined {
     return this.bindings.get(name) ?? this.parent?.lookupAddress(name);
   }

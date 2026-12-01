@@ -83,7 +83,7 @@ export function PanelsDropdown() {
     {
       id: "main-views",
       label: "Execution Views",
-      description: "AST, Stack, Visualization, Array & Pointer Views",
+      description: "AST, Declarations, Visualization",
       checked: isRightPanelVisible && isMainViewsVisible,
       onToggle: handleToggleMainViews,
     },

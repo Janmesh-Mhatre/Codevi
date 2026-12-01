@@ -81,6 +81,8 @@ export interface StackFrameSnapshot {
    * had an established Record<string, CValue> shape other code depends
    * on exactly as-is. */
   addresses: Record<string, Address>;
+  /** P0.5D: names of stack variables that are struct instances (not pointers). */
+  structVarNames?: string[];
 }
 
 /** What kind of value an interactive input request expects — reuses
@@ -152,6 +154,10 @@ export interface InterpreterStep {
   globals?: Record<string, CValue>;
   /** Global variables storage addresses. */
   globalAddresses?: Record<string, Address>;
+  /** P0.5D: struct definitions visible in the current scope. */
+  structDefs?: Record<string, StructDefinition>;
+  /** P0.5D: names of global variables that are struct instances. */
+  globalStructVarNames?: string[];
 }
 
 /** Thrown for anything the interpreter genuinely cannot make sense of —

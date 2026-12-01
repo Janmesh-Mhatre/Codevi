@@ -64,6 +64,8 @@ export interface MemoryCell {
   /** For display/error messages — a variable name for stack cells, or a
    * description like "heap block H002[1]" for a heap element. */
   label: string;
+  /** False when only zero/default-initialized (e.g. uninitialized struct slots). */
+  initialized?: boolean;
 }
 
 export interface HeapAllocation {
@@ -220,7 +222,21 @@ export class MemoryModel {
       throw new CRuntimeError(`Invalid memory access at ${formatAddress(address)} — this location doesn't exist`);
     }
     cell.value = value;
+    cell.initialized = true;
     this.recordEvent({ kind: "write", address });
+  }
+
+  /** Writes a default/zero-initialized value without marking the slot as explicitly initialized. */
+  writeDefault(address: Address, value: CValue): void {
+    const cell = this.cells.get(this.key(address));
+    if (!cell) return;
+    cell.value = value;
+    cell.initialized = false;
+  }
+
+  isInitialized(address: Address): boolean {
+    const cell = this.cells.get(this.key(address));
+    return cell ? cell.initialized !== false : false;
   }
 
   labelOf(address: Address): string {

@@ -101,6 +101,7 @@ function toStackFrame(frame: StackFrameSnapshot, isActive: boolean, memory: Memo
     locals: toPlainValues(frame.locals, memory),
     addresses: frame.addresses,
     isActive,
+    structVarNames: frame.structVarNames,
   };
 }
 
@@ -367,6 +368,40 @@ export function toExecutionStep(step: InterpreterStep): ExecutionStep {
       }
       return access;
     });
+  const initializedSlots: Record<string, boolean[]> = {};
+  const recordInitForAddr = (addr: Address | undefined) => {
+    if (!addr || addr.space !== "stack") return;
+    const arr = step.memory.getStackArray(addr);
+    if (!arr) return;
+    const key = formatAddress(arr.baseAddress);
+    if (initializedSlots[key]) return;
+    const flags: boolean[] = [];
+    for (let i = 0; i < arr.slotCount; i++) {
+      flags.push(step.memory.isInitialized({ space: "stack", id: arr.baseAddress.id, slot: i }));
+    }
+    initializedSlots[key] = flags;
+  };
+  for (const frame of step.callStack) {
+    for (const addr of Object.values(frame.addresses)) {
+      recordInitForAddr(addr);
+    }
+    for (const val of [...Object.values(frame.parameters), ...Object.values(frame.locals)]) {
+      if (val.kind === "pointer" && val.target) recordInitForAddr(val.target);
+      else if (val.kind === "array") recordInitForAddr(val.baseAddress);
+    }
+  }
+  if (step.globalAddresses) {
+    for (const addr of Object.values(step.globalAddresses)) {
+      recordInitForAddr(addr);
+    }
+  }
+  if (step.globals) {
+    for (const val of Object.values(step.globals)) {
+      if (val.kind === "pointer" && val.target) recordInitForAddr(val.target);
+      else if (val.kind === "array") recordInitForAddr(val.baseAddress);
+    }
+  }
+
   return {
     line: step.node.startPosition.row,
     column: step.node.startPosition.column,
@@ -381,6 +416,9 @@ export function toExecutionStep(step: InterpreterStep): ExecutionStep {
     heap,
     globals: step.globals ? toPlainValues(step.globals, step.memory) : undefined,
     globalAddresses: step.globalAddresses,
+    structDefs: step.structDefs,
+    globalStructVarNames: step.globalStructVarNames,
+    initializedSlots,
     pointerView: computePointerViewData(
       callStack,
       heap,

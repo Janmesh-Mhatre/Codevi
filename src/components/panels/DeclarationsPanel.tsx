@@ -4,6 +4,8 @@ import { useExecutionStore } from "../../state/executionStore";
 import { formatExecutionValue } from "../../execution/utils/formatValue";
 import { formatAddress, type Address } from "../../memory/memory";
 import type { ExecutionValue, HeapBlock, StackFrame } from "../../execution/models/executionTypes";
+import type { StructDefinition } from "../../interpreter/types";
+import { StructInstanceCard, StructArrayCard } from "./DeclarationStructCard";
 
 interface VizEntry {
   name: string;
@@ -26,12 +28,27 @@ function formatParameters(parameters: Record<string, ExecutionValue>): string {
   return `(${entries.map(([name, value]) => `${name}=${formatExecutionValue(value)}`).join(", ")})`;
 }
 
-/** Resolves a pointer chain: pp → p → x (or pp → p → H001) */
+function formatPtrDeclType(val: ExecutionValue): string {
+  if (val.kind !== "pointer") return val.type;
+  const raw = val.type.trim();
+  if (raw.endsWith("*")) {
+    const m = raw.match(/^(.*?)(\*+)$/);
+    if (m) return `${m[1].trim()} ${m[2]}*`;
+  }
+  return `${raw} *`;
+}
+
+function isStructArrayType(typeStr: string): boolean {
+  return /^struct\s+\w+\[/.test(typeStr);
+}
+
+/** Resolves a pointer chain: pp → p → x (or pp → p → H001, or pptr → ptr → s1) */
 function resolveChain(
   name: string,
   allVars: Record<string, ExecutionValue>,
   entries: VizEntry[],
   maxDepth: number,
+  structVarNames: Set<string>,
 ): string {
   let current = allVars[name];
   const parts: string[] = [name];
@@ -43,6 +60,9 @@ function resolveChain(
     );
     if (targetEntry) {
       parts.push(targetEntry.name);
+      if (structVarNames.has(targetEntry.name)) {
+        break;
+      }
       current = targetEntry.value;
     } else {
       parts.push(targetAddr);
@@ -64,11 +84,16 @@ function resolveChain(
 export function DeclarationsPanel() {
   const status = useExecutionStore((state) => state.status);
   const currentStep = useExecutionStore((state) => state.currentStep);
-  // Global declarations separated into variables and arrays
-  const { globalVariables, globalArrays } = useMemo(() => {
+  // Global declarations separated into variables, structs, arrays, and struct arrays
+  const { globalVariables, globalStructs, globalArrays, globalStructArrays } = useMemo(() => {
     const vars: VizEntry[] = [];
+    const structs: VizEntry[] = [];
     const arrs: ArrayEntry[] = [];
-    if (!currentStep?.globals) return { globalVariables: vars, globalArrays: arrs };
+    const sArrs: ArrayEntry[] = [];
+    if (!currentStep?.globals) {
+      return { globalVariables: vars, globalStructs: structs, globalArrays: arrs, globalStructArrays: sArrs };
+    }
+    const gStructSet = new Set(currentStep.globalStructVarNames ?? []);
 
     for (const [name, val] of Object.entries(currentStep.globals)) {
       const addr = currentStep.globalAddresses?.[name];
@@ -76,13 +101,17 @@ export function DeclarationsPanel() {
         const is2D = !!val.dimensions && val.dimensions.length === 2;
         const rows = is2D ? val.dimensions![0] : 1;
         const cols = is2D ? val.dimensions![1] : val.length;
-        arrs.push({ name, value: val, address: addr, is2D, rows, cols });
+        const entry = { name, value: val, address: addr, is2D, rows, cols };
+        if (isStructArrayType(val.type)) sArrs.push(entry);
+        else arrs.push(entry);
+      } else if (gStructSet.has(name) && val.kind === "pointer") {
+        structs.push({ name, value: val, address: addr });
       } else {
         vars.push({ name, value: val, address: addr });
       }
     }
-    return { globalVariables: vars, globalArrays: arrs };
-  }, [currentStep?.globals, currentStep?.globalAddresses]);
+    return { globalVariables: vars, globalStructs: structs, globalArrays: arrs, globalStructArrays: sArrs };
+  }, [currentStep?.globals, currentStep?.globalAddresses, currentStep?.globalStructVarNames]);
 
   const frames = currentStep?.callStack ? [...currentStep.callStack].reverse() : [];
   const heap = currentStep?.heap ?? [];
@@ -99,7 +128,18 @@ export function DeclarationsPanel() {
     return access ? access.kind : null;
   };
 
-  const hasGlobals = globalVariables.length > 0 || globalArrays.length > 0;
+  const hasGlobals =
+    globalVariables.length > 0 ||
+    globalStructs.length > 0 ||
+    globalArrays.length > 0 ||
+    globalStructArrays.length > 0;
+  const allStructVarNames = useMemo(() => {
+    const set = new Set<string>(currentStep?.globalStructVarNames ?? []);
+    for (const f of frames) {
+      for (const n of f.structVarNames ?? []) set.add(n);
+    }
+    return set;
+  }, [currentStep?.globalStructVarNames, frames]);
   if (!currentStep || (frames.length === 0 && heap.length === 0 && !hasGlobals) || status === "idle") {
     return (
       <div className="bg-blueprint-grid flex h-full flex-col items-center justify-center gap-1 p-6 text-center">
@@ -118,7 +158,10 @@ export function DeclarationsPanel() {
       ? Object.entries(currentStep.globals).map(([name, value]) => ({
           name,
           value,
-          address: currentStep.globalAddresses?.[name],
+          address:
+            allStructVarNames.has(name) && value.kind === "pointer" && value.target
+              ? value.target
+              : currentStep.globalAddresses?.[name],
         }))
       : []),
     ...frames.flatMap((frame) => {
@@ -126,7 +169,10 @@ export function DeclarationsPanel() {
       return Object.entries(allVars).map(([name, value]) => ({
         name,
         value,
-        address: frame.addresses[name],
+        address:
+          allStructVarNames.has(name) && value.kind === "pointer" && value.target
+            ? value.target
+            : frame.addresses[name],
       }));
     }),
   ];
@@ -141,7 +187,7 @@ export function DeclarationsPanel() {
         </div>
 
         {/* Global Declarations Card (if any) */}
-        {(globalVariables.length > 0 || globalArrays.length > 0) && (
+        {hasGlobals && (
           <div className="rounded-md border border-border bg-surface-raised">
             <div className="flex items-center gap-2 px-2.5 py-1.5 border-b border-border">
               <Box size={13} className="text-accent" />
@@ -189,7 +235,7 @@ export function DeclarationsPanel() {
                           )}
                         </div>
                         <div className="flex items-center gap-1.5 text-right shrink-0">
-                          <span className="text-fg-muted text-[11px]">{value.type}{isPtr ? " *" : ""}</span>
+                          <span className="text-fg-muted text-[11px]">{formatPtrDeclType(value)}</span>
                           {isPtr ? (
                             isNull ? (
                               <span className="text-fg-muted">NULL</span>
@@ -207,9 +253,61 @@ export function DeclarationsPanel() {
               </div>
             )}
 
+            {/* Global Structures */}
+            {globalStructs.length > 0 && (
+              <div className={`${globalVariables.length > 0 ? "border-t border-border" : ""} px-2.5 py-2 flex flex-col gap-2.5`}>
+                <div className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-accent/80 font-mono">
+                  <Box size={12} />
+                  <span>Structures ({globalStructs.length})</span>
+                </div>
+                <div className="flex flex-col gap-2.5">
+                  {globalStructs.map((s) =>
+                    s.value.kind === "pointer" ? (
+                      <StructInstanceCard
+                        key={s.name}
+                        name={s.name}
+                        value={s.value}
+                        address={s.address}
+                        structDefs={currentStep.structDefs}
+                        initializedSlots={currentStep.initializedSlots}
+                        allEntries={allEntries}
+                        heap={heap}
+                        getAccessHighlight={getAccessHighlight}
+                      />
+                    ) : null,
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* Global Structure Arrays */}
+            {globalStructArrays.length > 0 && (
+              <div className={`${globalVariables.length > 0 || globalStructs.length > 0 ? "border-t border-border" : ""} px-2.5 py-2 flex flex-col gap-2.5`}>
+                <div className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-accent/80 font-mono">
+                  <Table size={12} />
+                  <span>Structure Arrays ({globalStructArrays.length})</span>
+                </div>
+                <div className="flex flex-col gap-2.5">
+                  {globalStructArrays.map((arr) => (
+                    <StructArrayCard
+                      key={arr.name}
+                      name={arr.name}
+                      value={arr.value}
+                      address={arr.address}
+                      structDefs={currentStep.structDefs}
+                      initializedSlots={currentStep.initializedSlots}
+                      allEntries={allEntries}
+                      heap={heap}
+                      getAccessHighlight={getAccessHighlight}
+                    />
+                  ))}
+                </div>
+              </div>
+            )}
+
             {/* Global Arrays Section (reuses ExistingArrayCard) */}
             {globalArrays.length > 0 && (
-              <div className={`${globalVariables.length > 0 ? "border-t border-border" : ""} px-2.5 py-2 flex flex-col gap-2.5`}>
+              <div className={`${globalVariables.length > 0 || globalStructs.length > 0 || globalStructArrays.length > 0 ? "border-t border-border" : ""} px-2.5 py-2 flex flex-col gap-2.5`}>
                 <div className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-accent/80 font-mono">
                   <Table size={12} />
                   <span>Arrays ({globalArrays.length})</span>
@@ -239,6 +337,9 @@ export function DeclarationsPanel() {
               key={`${frame.callDepth}-${frame.functionName}`}
               frame={frame}
               allEntries={allEntries}
+              allStructVarNames={allStructVarNames}
+              structDefs={currentStep.structDefs}
+              initializedSlots={currentStep.initializedSlots}
               heap={heap}
               getAccessHighlight={getAccessHighlight}
             />
@@ -274,15 +375,29 @@ export function DeclarationsPanel() {
 interface StackFrameCardProps {
   frame: StackFrame;
   allEntries: VizEntry[];
+  allStructVarNames: Set<string>;
+  structDefs?: Record<string, StructDefinition>;
+  initializedSlots?: Record<string, boolean[]>;
   heap: HeapBlock[];
   getAccessHighlight: (addr?: Address) => "read" | "write" | null;
 }
 
-function StackFrameCard({ frame, allEntries, heap, getAccessHighlight }: StackFrameCardProps) {
-  const { variables, arrays, allVars } = useMemo(() => {
+function StackFrameCard({
+  frame,
+  allEntries,
+  allStructVarNames,
+  structDefs,
+  initializedSlots,
+  heap,
+  getAccessHighlight,
+}: StackFrameCardProps) {
+  const { variables, structs, arrays, structArrays, allVars } = useMemo(() => {
     const vars: VizEntry[] = [];
+    const structsList: VizEntry[] = [];
     const arrs: ArrayEntry[] = [];
+    const sArrs: ArrayEntry[] = [];
     const combined: Record<string, ExecutionValue> = { ...frame.parameters, ...frame.locals };
+    const frameStructSet = new Set(frame.structVarNames ?? []);
 
     for (const [name, val] of Object.entries(combined)) {
       const addr = frame.addresses[name];
@@ -290,13 +405,23 @@ function StackFrameCard({ frame, allEntries, heap, getAccessHighlight }: StackFr
         const is2D = !!val.dimensions && val.dimensions.length === 2;
         const rows = is2D ? val.dimensions![0] : 1;
         const cols = is2D ? val.dimensions![1] : val.length;
-        arrs.push({ name, value: val, address: addr, is2D, rows, cols });
+        const entry = { name, value: val, address: addr, is2D, rows, cols };
+        if (isStructArrayType(val.type)) sArrs.push(entry);
+        else arrs.push(entry);
+      } else if (frameStructSet.has(name) && val.kind === "pointer") {
+        structsList.push({ name, value: val, address: addr });
       } else {
         vars.push({ name, value: val, address: addr });
       }
     }
 
-    return { variables: vars, arrays: arrs, allVars: combined };
+    return {
+      variables: vars,
+      structs: structsList,
+      arrays: arrs,
+      structArrays: sArrs,
+      allVars: combined,
+    };
   }, [frame]);
 
   return (
@@ -344,7 +469,7 @@ function StackFrameCard({ frame, allEntries, heap, getAccessHighlight }: StackFr
               }
             }
 
-            const chain = isPtr ? resolveChain(name, allVars, allEntries, 4) : "";
+            const chain = isPtr ? resolveChain(name, allVars, allEntries, 4, allStructVarNames) : "";
 
             let accessBg = "";
             if (highlight === "write") accessBg = "bg-[#f59e0b]/10 rounded px-1 -mx-1";
@@ -360,7 +485,7 @@ function StackFrameCard({ frame, allEntries, heap, getAccessHighlight }: StackFr
                     )}
                   </div>
                   <div className="flex items-center gap-1.5 text-right shrink-0">
-                    <span className="text-fg-muted text-[11px]">{value.type}{isPtr ? " *" : ""}</span>
+                    <span className="text-fg-muted text-[11px]">{formatPtrDeclType(value)}</span>
                     {isPtr ? (
                       isNull ? (
                         <span className="text-fg-muted">NULL</span>
@@ -383,6 +508,58 @@ function StackFrameCard({ frame, allEntries, heap, getAccessHighlight }: StackFr
         </div>
       )}
 
+      {/* Structures Section */}
+      {structs.length > 0 && (
+        <div className="border-t border-border px-2.5 py-2 flex flex-col gap-2.5">
+          <div className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-accent/80 font-mono">
+            <Box size={12} />
+            <span>Structures ({structs.length})</span>
+          </div>
+          <div className="flex flex-col gap-2.5">
+            {structs.map((s) =>
+              s.value.kind === "pointer" ? (
+                <StructInstanceCard
+                  key={s.name}
+                  name={s.name}
+                  value={s.value}
+                  address={s.address}
+                  structDefs={structDefs}
+                  initializedSlots={initializedSlots}
+                  allEntries={allEntries}
+                  heap={heap}
+                  getAccessHighlight={getAccessHighlight}
+                />
+              ) : null,
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Structure Arrays Section */}
+      {structArrays.length > 0 && (
+        <div className="border-t border-border px-2.5 py-2 flex flex-col gap-2.5">
+          <div className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-accent/80 font-mono">
+            <Table size={12} />
+            <span>Structure Arrays ({structArrays.length})</span>
+          </div>
+          <div className="flex flex-col gap-2.5">
+            {structArrays.map((arr) => (
+              <StructArrayCard
+                key={arr.name}
+                name={arr.name}
+                value={arr.value}
+                address={arr.address}
+                structDefs={structDefs}
+                initializedSlots={initializedSlots}
+                allEntries={allEntries}
+                heap={heap}
+                getAccessHighlight={getAccessHighlight}
+              />
+            ))}
+          </div>
+        </div>
+      )}
+
       {/* Arrays Section (Preserved existing array rendering behavior) */}
       {arrays.length > 0 && (
         <div className="border-t border-border px-2.5 py-2 flex flex-col gap-2.5">
@@ -402,7 +579,7 @@ function StackFrameCard({ frame, allEntries, heap, getAccessHighlight }: StackFr
         </div>
       )}
 
-      {variables.length === 0 && arrays.length === 0 && (
+      {variables.length === 0 && structs.length === 0 && structArrays.length === 0 && arrays.length === 0 && (
         <div className="border-t border-border px-2.5 py-1 text-xs text-fg-muted italic">
           No local variables
         </div>

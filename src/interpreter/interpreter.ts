@@ -482,7 +482,16 @@ function buildFrameSnapshot(frame: RuntimeFrame, callDepth: number): StackFrameS
     if (frame.parameterNames.includes(name)) parameters[name] = value;
     else locals[name] = value;
   }
-  return { functionName: frame.functionName, callDepth, line: frame.currentNode.startPosition.row, parameters, locals, addresses };
+  const structVarNames = frame.currentScope.getStructVarNames();
+  return {
+    functionName: frame.functionName,
+    callDepth,
+    line: frame.currentNode.startPosition.row,
+    parameters,
+    locals,
+    addresses,
+    structVarNames,
+  };
 }
 
 function makeStep(
@@ -506,6 +515,10 @@ function makeStep(
   scope.memory.markStepStart();
   const globals = currentGlobalScope ? currentGlobalScope.snapshot() : undefined;
   const globalAddresses = currentGlobalScope ? currentGlobalScope.snapshotAddresses() : undefined;
+  const globalStructVarNames = currentGlobalScope ? currentGlobalScope.getStructVarNames() : undefined;
+  const structDefs: Record<string, StructDefinition> = {};
+  for (const [k, v] of globalStructDefs) structDefs[k] = v;
+  Object.assign(structDefs, scope.getAllStructDefs());
   return {
     node,
     kind,
@@ -518,6 +531,8 @@ function makeStep(
     stepAccesses,
     globals,
     globalAddresses,
+    structDefs,
+    globalStructVarNames,
     ...extra,
   };
 }
@@ -1438,7 +1453,7 @@ function zeroInitializeStructAtAddress(
         if (nestedDef) {
           zeroInitializeStructAtAddress(nestedDef, elemAddr, elemPrefix, scope);
         } else {
-          scope.memory.write(elemAddr, defaultValueForType("int"));
+          scope.memory.writeDefault(elemAddr, defaultValueForType("int"));
           scope.memory.setLabel(elemAddr, elemPrefix);
         }
       }
@@ -1452,13 +1467,32 @@ function zeroInitializeStructAtAddress(
         : defaultPointerValue(field.type.pointee);
     for (let i = 0; i < count; i++) {
       const slotAddr: Address = { ...fieldAddr, slot: fieldAddr.slot + i };
-      scope.memory.write(slotAddr, fieldDefault);
+      scope.memory.writeDefault(slotAddr, fieldDefault);
       scope.memory.setLabel(
         slotAddr,
         count > 1 ? `${labelPrefix}.${field.name}[${i}]` : `${labelPrefix}.${field.name}`,
       );
     }
   }
+}
+
+/** Decodes a C string_literal node's text (stripping quotes and basic escapes). */
+function decodeStringLiteral(text: string): string {
+  const inner = text.startsWith('"') && text.endsWith('"') ? text.slice(1, -1) : text;
+  let out = "";
+  for (let i = 0; i < inner.length; i++) {
+    if (inner[i] === "\\" && i + 1 < inner.length) {
+      const next = inner[++i];
+      if (next === "n") out += "\n";
+      else if (next === "t") out += "\t";
+      else if (next === "r") out += "\r";
+      else if (next === "0") out += "\0";
+      else out += next;
+    } else {
+      out += inner[i];
+    }
+  }
+  return out;
 }
 
 /** Copies `slotCount` contiguous memory slots from `srcAddr` to `destAddr` (shallow value copy). */
@@ -1469,8 +1503,14 @@ function copyStructSlots(
   memory: MemoryModel,
 ): void {
   for (let i = 0; i < slotCount; i++) {
-    const val = memory.read({ ...srcAddr, slot: srcAddr.slot + i });
-    memory.write({ ...destAddr, slot: destAddr.slot + i }, val);
+    const srcSlot: Address = { ...srcAddr, slot: srcAddr.slot + i };
+    const destSlot: Address = { ...destAddr, slot: destAddr.slot + i };
+    const val = memory.read(srcSlot);
+    if (memory.isInitialized(srcSlot)) {
+      memory.write(destSlot, val);
+    } else {
+      memory.writeDefault(destSlot, val);
+    }
   }
 }
 
@@ -1499,6 +1539,15 @@ function* initializeStructField(
       callStack,
       false,
     );
+    return;
+  }
+
+  if (field.arraySize !== undefined && field.type === "char" && initExpr.type === "string_literal") {
+    const decoded = decodeStringLiteral(initExpr.text);
+    for (let i = 0; i < field.arraySize; i++) {
+      const ch = i < decoded.length ? decoded.charCodeAt(i) : 0;
+      scope.memory.write({ ...fieldAddr, slot: fieldAddr.slot + i }, scalar("char", ch));
+    }
     return;
   }
 
