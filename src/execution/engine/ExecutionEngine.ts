@@ -43,14 +43,22 @@ const MAX_LOG_ENTRIES = 50;
 
 let logIdCounter = 0;
 
-function toPlainValue(value: CValue, memory?: MemoryModel): ExecutionValue {
+function toPlainValue(value: CValue, memory?: MemoryModel, includeStructValues = true): ExecutionValue {
   if (value.kind === "pointer") {
     let structValues: ExecutionValue[] | undefined;
-    if (memory && value.target && value.target.space === "stack" && typeof value.pointerType.pointee !== "string" && "kind" in value.pointerType.pointee && value.pointerType.pointee.kind === "struct") {
+    if (
+      includeStructValues &&
+      memory &&
+      value.target &&
+      value.target.space === "stack" &&
+      typeof value.pointerType.pointee !== "string" &&
+      "kind" in value.pointerType.pointee &&
+      value.pointerType.pointee.kind === "struct"
+    ) {
       const arr = memory.getStackArray(value.target);
       if (arr) {
         const slotVals = memory.stackArraySlotValues(value.target);
-        structValues = slotVals.map((v) => toPlainValue(v, memory));
+        structValues = slotVals.map((v) => toPlainValue(v, memory, false));
       }
     }
     return {
@@ -77,7 +85,7 @@ function toPlainValue(value: CValue, memory?: MemoryModel): ExecutionValue {
       type: typeStr,
       address: value.baseAddress,
       length: value.length,
-      values: slotValues.map((v) => toPlainValue(v, memory)),
+      values: slotValues.map((v) => toPlainValue(v, memory, false)),
       dimensions: value.dimensions,
     };
   }
@@ -163,7 +171,11 @@ function computePointerViewData(
     for (const [name, value] of Object.entries(vars)) {
       const addr = frame.addresses[name];
       if (addr) {
-        const addrKey = `${addr.space}:${addr.id}:${addr.slot}`;
+        const canonicalAddr =
+          frame.structVarNames?.includes(name) && value.kind === "pointer" && value.target
+            ? value.target
+            : addr;
+        const addrKey = `${canonicalAddr.space}:${canonicalAddr.id}:${canonicalAddr.slot}`;
         addressToName.set(addrKey, name);
 
         // Fill array values from memory for display if not already populated

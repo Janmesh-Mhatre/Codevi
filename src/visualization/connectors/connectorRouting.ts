@@ -77,6 +77,33 @@ export function getFieldColor(fieldName?: string, status?: PointerRelationship["
   }
 }
 
+export const POINTER_COLOR_PALETTE = [
+  "var(--color-accent)",
+  "var(--color-active)",
+  "#a78bfa",
+  "#34d399",
+  "#f472b6",
+  "#38bdf8",
+  "#f59e0b",
+];
+
+/**
+ * Deterministic color by pointer identity (variable name or `var.field`),
+ * ensuring distinct pointers retain their color across reassignments.
+ */
+export function getPointerIdentityColor(
+  pointerId: string,
+  status?: PointerRelationship["status"],
+): string {
+  if (status === "null") return "var(--color-fg-muted)";
+  if (status === "freed" || status === "invalid") return "var(--color-danger)";
+  let hash = 0;
+  for (let i = 0; i < pointerId.length; i++) {
+    hash = (hash * 31 + pointerId.charCodeAt(i)) & 0xffffffff;
+  }
+  return POINTER_COLOR_PALETTE[Math.abs(hash) % POINTER_COLOR_PALETTE.length];
+}
+
 /**
  * Maps a stroke color to its corresponding SVG marker ID in <defs>.
  */
@@ -88,6 +115,8 @@ export function getMarkerForColor(color: string): string {
   if (color.includes("a78bfa")) return "arrow-violet";
   if (color.includes("34d399")) return "arrow-emerald";
   if (color.includes("f472b6")) return "arrow-pink";
+  if (color.includes("38bdf8")) return "arrow-sky";
+  if (color.includes("f59e0b")) return "arrow-amber";
   return "arrow-valid";
 }
 
@@ -328,6 +357,104 @@ export function routeDirect(
   y2: number,
 ): string {
   return `M ${x1} ${y1} L ${x2} ${y2}`;
+}
+
+export interface ConnectionRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+export interface RoutedConnectionGeometry {
+  pathD: string;
+  maxX: number;
+  maxY: number;
+}
+
+/**
+ * Generic structure connection router adapting linkedListLayout.ts principles
+ * to arbitrary 2D card positions and multi-member anchors:
+ * - Self-reference: dedicated loop outside the card
+ * - Forward horizontal (target ahead of source): direct line (with lane offset if parallel)
+ * - Backward horizontal (target behind source): smooth Bézier curve underneath nodes
+ * - Same-column vertical (Stack/Memory): lane-separated outward curves avoiding card bodies
+ */
+export function routeStructureConnection(
+  srcRect: ConnectionRect,
+  tgtRect: ConnectionRect,
+  startX: number,
+  startY: number,
+  endX: number,
+  endY: number,
+  laneIndex: number = 0,
+  pairIndex: number = 0,
+  verticalDiff: number = 0,
+): RoutedConnectionGeometry {
+  // 1. Self-reference: dedicated loop outside the right edge of the card
+  if (srcRect === tgtRect || (srcRect.x === tgtRect.x && srcRect.y === tgtRect.y)) {
+    const outwardOffset = 45 + laneIndex * 30;
+    const r = outwardOffset * 0.6;
+    return {
+      pathD: routeSelfLoop(startX, startY, laneIndex),
+      maxX: startX + r + 16,
+      maxY: Math.max(startY + 25, srcRect.y + srcRect.h),
+    };
+  }
+
+  // 2. Target horizontally ahead of source (linkedListLayout forward rule: direct line)
+  if (tgtRect.x >= srcRect.x + srcRect.w) {
+    const laneOffset = pairIndex * 14;
+    if (pairIndex === 0) {
+      return {
+        pathD: `M ${startX} ${startY} L ${endX} ${endY}`,
+        maxX: Math.max(startX, endX),
+        maxY: Math.max(startY, endY),
+      };
+    }
+    const midX = (startX + endX) / 2;
+    const ctrlY = (startY + endY) / 2 + (pairIndex % 2 === 1 ? -laneOffset : laneOffset);
+    return {
+      pathD: `M ${startX} ${startY} Q ${midX} ${ctrlY}, ${endX} ${endY}`,
+      maxX: Math.max(startX, endX),
+      maxY: Math.max(startY, endY, ctrlY),
+    };
+  }
+
+  // 3. Target horizontally behind source (linkedListLayout backward rule: curve underneath)
+  if (tgtRect.x + tgtRect.w <= srcRect.x) {
+    const arcY = Math.max(srcRect.y + srcRect.h, tgtRect.y + tgtRect.h) + 40 + laneIndex * 20;
+    return {
+      pathD: `M ${startX} ${startY} C ${startX + 30} ${arcY}, ${endX - 30} ${arcY}, ${endX} ${endY}`,
+      maxX: Math.max(startX + 30, endX),
+      maxY: arcY + 12,
+    };
+  }
+
+  // 4. Same-column vertical layout (Stack/Memory column): outward lane-separated curves
+  const extraOffset = pairIndex * 24;
+  let laneOffset: number;
+  let pathD: string;
+  if (verticalDiff === 1) {
+    laneOffset = 34 + extraOffset;
+    pathD = routeAdjacentHeap(startX, startY, endX, endY, laneOffset);
+  } else if (verticalDiff === -1) {
+    laneOffset = 56 + extraOffset;
+    pathD = routeReverseHeap(startX, startY, endX, endY, laneOffset);
+  } else if (verticalDiff < -1) {
+    const skipped = Math.abs(verticalDiff) - 1;
+    laneOffset = 82 + Math.min(44, skipped * 14) + extraOffset;
+    pathD = routeCircularClosing(startX, startY, endX, endY, laneOffset);
+  } else {
+    laneOffset = 66 + extraOffset;
+    pathD = routeCircularClosing(startX, startY, endX, endY, laneOffset);
+  }
+
+  return {
+    pathD,
+    maxX: Math.max(startX, endX) + laneOffset + 24,
+    maxY: Math.max(startY, endY),
+  };
 }
 
 /**

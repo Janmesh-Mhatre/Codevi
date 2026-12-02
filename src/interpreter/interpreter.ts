@@ -1120,6 +1120,34 @@ function* callFunction(
         fnNode,
       );
     }
+    if (typeof resolved.type !== "string" && resolved.type.kind === "struct") {
+      const structDef = scope.lookupStruct(resolved.type.name);
+      if (!structDef) {
+        throw new InterpreterError(`Unknown struct type "struct ${resolved.type.name}"`, fnNode);
+      }
+      if (
+        !argVal ||
+        !isPointer(argVal) ||
+        typeof argVal.pointerType.pointee === "string" ||
+        argVal.pointerType.pointee.kind !== "struct" ||
+        argVal.pointerType.pointee.name !== resolved.type.name ||
+        argVal.target === null
+      ) {
+        throw new InterpreterError(
+          `Incompatible argument for struct parameter "${resolved.name}" in "${name}": expected struct ${resolved.type.name}`,
+          fnNode,
+        );
+      }
+      const copyAddr = scope.memory.allocateStackArray(
+        resolved.name,
+        structDef.slotCount,
+        defaultValueForType("int"),
+      );
+      zeroInitializeStructAtAddress(structDef, copyAddr, resolved.name, scope);
+      copyStructSlots(argVal.target, copyAddr, structDef.slotCount, scope.memory);
+      scope.declareStruct(resolved.name, pointerValue(resolved.type, copyAddr));
+      return;
+    }
     scope.declare(resolved.name, argVal ?? defaultForResolvedType(resolved.type));
   });
 

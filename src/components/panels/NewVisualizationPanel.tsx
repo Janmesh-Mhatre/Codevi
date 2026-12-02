@@ -13,12 +13,21 @@ import {
   getFieldColor,
   getMarkerForColor,
   orderHeapBlocks,
+  routeStructureConnection,
+  POINTER_COLOR_PALETTE,
 } from "../../visualization/connectors/connectorRouting";
 import { detectPointerViewTrees } from "./pointerViewTreeLayout";
 import { detectPointerViewGraph } from "./pointerViewGraphLayout";
 import { detectGraphModels } from "../../visualization/detectors/graphDetector";
 import { layoutGraphStructures } from "../../visualization/layout/graphLayout";
 import { graphModelToStructureItem } from "../../visualization/models/graphTypes";
+import {
+  buildStructVisualRows,
+  extractStructName,
+  getStructMemberAnchor,
+  STRUCT_HEADER_H,
+  type BuiltStructLayout,
+} from "./vizStructHelpers";
 import type {
   PointerRelationship,
   PointerViewVariable,
@@ -186,6 +195,15 @@ export function NewVisualizationPanel() {
   const stepAccesses = currentStep?.stepAccesses ?? [];
   const pointerView = currentStep?.pointerView;
   const [selected, setSelected] = useState<string | null>(null);
+  const [collapsedStructPaths, setCollapsedStructPaths] = useState<Set<string>>(() => new Set());
+  const toggleStructPath = (path: string) => {
+    setCollapsedStructPaths((prev) => {
+      const next = new Set(prev);
+      if (next.has(path)) next.delete(path);
+      else next.add(path);
+      return next;
+    });
+  };
 
   // Helper to determine access highlight for an address
   const getAccessHighlight = (targetAddr?: Address): "read" | "write" | null => {
@@ -444,6 +462,16 @@ export function NewVisualizationPanel() {
   const hasMatrixOrListGraphs = matrixOrListGraphs.length > 0;
   const hasMemory = hasStack || hasHeap || hasMatrixOrListGraphs;
 
+  const allStructVarNames = useMemo(() => {
+    const set = new Set<string>(currentStep?.globalStructVarNames ?? []);
+    if (currentStep?.callStack) {
+      for (const f of currentStep.callStack) {
+        for (const n of f.structVarNames ?? []) set.add(n);
+      }
+    }
+    return set;
+  }, [currentStep?.globalStructVarNames, currentStep?.callStack]);
+
   if (!currentStep || status === "idle") {
     return (
       <div className="bg-blueprint-grid flex h-full flex-col items-center justify-center gap-1.5 p-6 text-center">
@@ -469,15 +497,56 @@ export function NewVisualizationPanel() {
   }
 
   // --- MEMORY LAYOUT COMPUTATION ---
-  const stackNodeW = (hasHeap || hasMatrixOrListGraphs) ? NODE_W : EXPANDED_NODE_W;
+  const hasAnyStructVar = stackVariables.some(
+    (v) => allStructVarNames.has(v.name) && v.value.kind === "pointer",
+  );
+  const baseStackW = (hasHeap || hasMatrixOrListGraphs) ? NODE_W : EXPANDED_NODE_W;
+  const stackNodeW = hasAnyStructVar ? Math.max(baseStackW, 210) : baseStackW;
   const stackX = PAD;
 
-  const stackNodes: { x: number; y: number; w: number; h: number; v: PointerViewVariable }[] = [];
+  type PlacedStackNode = {
+    x: number;
+    y: number;
+    w: number;
+    h: number;
+    v: PointerViewVariable;
+    isStruct: boolean;
+    canonicalAddr: Address;
+    structLayout: BuiltStructLayout | null;
+  };
+  const stackNodes: PlacedStackNode[] = [];
   let stackY = TOP_PAD + 26;
   if (hasStack) {
     for (const v of stackVariables) {
-      const h = NODE_H;
-      stackNodes.push({ x: stackX, y: stackY, w: stackNodeW, h, v });
+      const isStruct = allStructVarNames.has(v.name) && v.value.kind === "pointer";
+      const canonicalAddr =
+        isStruct && v.value.kind === "pointer" && v.value.target ? v.value.target : v.address;
+      let structLayout: BuiltStructLayout | null = null;
+      if (isStruct && v.value.kind === "pointer") {
+        const structName = extractStructName(v.value.type);
+        const def = currentStep?.structDefs?.[structName];
+        if (def) {
+          structLayout = buildStructVisualRows(
+            def,
+            v.value.structValues ?? [],
+            canonicalAddr,
+            currentStep?.structDefs,
+            collapsedStructPaths,
+            v.name,
+          );
+        }
+      }
+      const h = structLayout ? structLayout.totalHeight : NODE_H;
+      stackNodes.push({
+        x: stackX,
+        y: stackY,
+        w: stackNodeW,
+        h,
+        v,
+        isStruct,
+        canonicalAddr,
+        structLayout,
+      });
       stackY += h + ROW_GAP;
     }
   }
@@ -653,46 +722,80 @@ export function NewVisualizationPanel() {
     ? Math.round(firstMatrixNode.x + firstMatrixNode.w / 2)
     : Math.round(heapX + HEAP_NODE_W / 2);
 
-  const hasCentralNull = relationships.some((r) => {
-    if (r.status !== "null") return false;
-    if (
-      r.pointerAddress?.space === "heap" &&
-      (treeLayout.treeBlockIds.has(r.pointerAddress.id) ||
-        graphLayout.graphBlockIds.has(r.pointerAddress.id))
-    ) {
-      return false;
-    }
-    if (r.pointerName.startsWith("H")) {
-      const match = r.pointerName.match(/^H(\d+)/);
+  const hasStructNullMember = stackNodes.some(
+    (n) => n.isStruct && n.structLayout?.rows.some((r) => r.kind === "pointer" && r.target === null),
+  );
+  const hasCentralNull =
+    hasStructNullMember ||
+    relationships.some((r) => {
+      if (r.status !== "null") return false;
       if (
-        match &&
-        (treeLayout.treeBlockIds.has(parseInt(match[1], 10)) ||
-          graphLayout.graphBlockIds.has(parseInt(match[1], 10)))
+        r.pointerAddress?.space === "heap" &&
+        (treeLayout.treeBlockIds.has(r.pointerAddress.id) ||
+          graphLayout.graphBlockIds.has(r.pointerAddress.id))
       ) {
         return false;
       }
-    }
-    return true;
-  });
+      if (r.pointerName.startsWith("H")) {
+        const match = r.pointerName.match(/^H(\d+)/);
+        if (
+          match &&
+          (treeLayout.treeBlockIds.has(parseInt(match[1], 10)) ||
+            graphLayout.graphBlockIds.has(parseInt(match[1], 10)))
+        ) {
+          return false;
+        }
+      }
+      return true;
+    });
 
   const nullNodeX = (hasHeap || hasMatrixOrListGraphs) && hasStack
     ? PAD + stackNodeW + COL_GAP / 2 - NULL_NODE_W / 2
     : PAD + stackNodeW / 2 - NULL_NODE_W / 2;
   const nullNodeY = Math.max(stackY, hasHeap ? heapEndY : 0, matrixMaxY) + 8;
 
-  const svgW = (hasHeap || hasMatrixOrListGraphs)
-    ? Math.max(heapMaxX + 160, treeLayout.maxX + 160, graphMaxX + 160, matrixMaxX + 160)
-    : Math.max(stackNodeW + PAD * 2 + 60, 360);
-  const svgH = Math.max(
-    stackY,
-    hasHeap ? heapEndY : 0,
-    matrixMaxY,
-    graphLayout.maxY,
-    hasCentralNull ? nullNodeY + NULL_NODE_H + PAD : 0,
-  ) + PAD + 30;
+  // Deterministic color assignment by pointer identity across stack pointers & struct pointer members
+  const stackPointerColorMap = new Map<string, string>();
+  let ptrColorIdx = 0;
+  for (const sn of stackNodes) {
+    if (sn.isStruct && sn.structLayout) {
+      for (const row of sn.structLayout.rows) {
+        if (row.kind === "pointer" && !stackPointerColorMap.has(row.path)) {
+          stackPointerColorMap.set(
+            row.path,
+            POINTER_COLOR_PALETTE[ptrColorIdx++ % POINTER_COLOR_PALETTE.length],
+          );
+        }
+      }
+    } else if (sn.v.value.kind === "pointer" && !stackPointerColorMap.has(sn.v.name)) {
+      stackPointerColorMap.set(
+        sn.v.name,
+        POINTER_COLOR_PALETTE[ptrColorIdx++ % POINTER_COLOR_PALETTE.length],
+      );
+    } else if (sn.v.value.kind === "array" && sn.v.value.type.includes("*")) {
+      sn.v.value.values.forEach((_, idx) => {
+        const elemId = `${sn.v.name}[${idx}]`;
+        if (!stackPointerColorMap.has(elemId)) {
+          stackPointerColorMap.set(
+            elemId,
+            POINTER_COLOR_PALETTE[ptrColorIdx++ % POINTER_COLOR_PALETTE.length],
+          );
+        }
+      });
+    }
+  }
+  const getStackPointerColor = (
+    pointerId: string,
+    status: PointerRelationship["status"],
+  ): string => {
+    if (status === "null") return "var(--color-fg-muted)";
+    if (status === "freed" || status === "invalid") return "var(--color-danger)";
+    return stackPointerColorMap.get(pointerId) ?? "var(--color-accent)";
+  };
 
   // Arrow computation
   type Arrow = {
+    id: string;
     kind: "stack-to-stack" | "stack-to-heap" | "heap-to-heap" | "heap-to-null" | "null";
     x1: number;
     y1: number;
@@ -708,8 +811,67 @@ export function NewVisualizationPanel() {
   const arrows: Arrow[] = [];
   let stackArrowCount = 0;
   let heapArrowCount = 0;
+  let maxStackOutwardX = stackX + stackNodeW + 60;
+  let maxStackOutwardY = stackY;
   const seenConnectorKeys = new Set<string>();
   const edgePairCounts = new Map<string, number>();
+  const stackIncomingCounts = new Map<number, number>();
+
+  const pushStackToStackArrow = (
+    id: string,
+    srcNode: PlacedStackNode,
+    targetNode: PlacedStackNode,
+    x1: number,
+    y1: number,
+    color: string,
+    dash: string | undefined,
+    label: string,
+  ) => {
+    const srcIdx = stackNodes.indexOf(srcNode);
+    const tgtIdx = stackNodes.indexOf(targetNode);
+    const diff = tgtIdx - srcIdx;
+
+    const pairKey = `stack:${srcIdx}->${tgtIdx}`;
+    const pairCount = edgePairCounts.get(pairKey) ?? 0;
+    edgePairCounts.set(pairKey, pairCount + 1);
+
+    const incomingIdx = stackIncomingCounts.get(tgtIdx) ?? 0;
+    stackIncomingCounts.set(tgtIdx, incomingIdx + 1);
+    const spreadOffset =
+      incomingIdx === 0 ? 0 : (incomingIdx % 2 === 1 ? 1 : -1) * Math.ceil(incomingIdx / 2) * 8;
+    const rawY2 = targetNode.y + targetNode.h / 2 + spreadOffset;
+    const y2 = Math.min(targetNode.y + targetNode.h - 8, Math.max(targetNode.y + 8, rawY2));
+    const x2 = targetNode.x + targetNode.w;
+
+    const idx = stackArrowCount++;
+    const routed = routeStructureConnection(
+      srcNode,
+      targetNode,
+      x1,
+      y1,
+      x2,
+      y2,
+      idx,
+      pairCount,
+      diff,
+    );
+
+    maxStackOutwardX = Math.max(maxStackOutwardX, routed.maxX);
+    maxStackOutwardY = Math.max(maxStackOutwardY, routed.maxY);
+    arrows.push({
+      id,
+      kind: "stack-to-stack",
+      x1,
+      y1,
+      x2,
+      y2,
+      color,
+      dash,
+      label,
+      stackIndex: idx,
+      customPath: routed.pathD,
+    });
+  };
 
   for (const rel of relationships) {
     const isHeapSource = rel.pointerAddress?.space === "heap";
@@ -746,6 +908,7 @@ export function NewVisualizationPanel() {
           continue;
         }
         arrows.push({
+          id: `heap-null:${srcKey}:${fieldName}`,
           kind: "heap-to-null",
           x1: srcHeapNode.x,
           y1: srcHeapNode.y + 44,
@@ -803,6 +966,7 @@ export function NewVisualizationPanel() {
           }
 
           arrows.push({
+            id: `heap:${connKey}`,
             kind: "heap-to-heap",
             x1,
             y1,
@@ -822,6 +986,8 @@ export function NewVisualizationPanel() {
 
     // Stack-originated pointer
     const srcNode = srcStackNode!;
+    // Struct instances emit member-level arrows below, not an outer-card arrow
+    if (srcNode.isStruct) continue;
     const srcKey = rel.pointerAddress ? formatAddress(rel.pointerAddress) : rel.pointerName;
     const tgtKey = rel.targetAddress ? formatAddress(rel.targetAddress) : "NULL";
     const connKey = `${srcKey}->${tgtKey}`;
@@ -830,13 +996,15 @@ export function NewVisualizationPanel() {
 
     const x1 = srcNode.x + srcNode.w;
     const y1 = srcNode.y + srcNode.h / 2;
+    const ptrColor = getStackPointerColor(rel.pointerName, rel.status);
 
     if (rel.status === "null") {
       arrows.push({
+        id: `stack-null:${rel.pointerName}`,
         kind: "null",
         x1, y1,
         x2: nullNodeX, y2: nullNodeY + NULL_NODE_H / 2,
-        color: statusColor(rel.status),
+        color: ptrColor,
         dash: undefined,
         label: rel.pointerName,
       });
@@ -849,6 +1017,7 @@ export function NewVisualizationPanel() {
         const stackIdx = stackArrowCount++;
         const customPath = routeStackToHeap(x1, y1, heapNode, heapNodes, stackIdx);
         arrows.push({
+          id: `stack-heap:${rel.pointerName}`,
           kind: "stack-to-heap",
           x1, y1,
           x2: heapNode.x, y2: heapNode.y + heapNode.h / 2,
@@ -864,24 +1033,172 @@ export function NewVisualizationPanel() {
 
     if (rel.targetAddress) {
       const targetNode = stackNodes.find((n) => {
-        const addr = n.v.address;
-        return addr.space === rel.targetAddress!.space && addr.id === rel.targetAddress!.id;
+        const addr = n.canonicalAddr;
+        return (
+          (addr.space === rel.targetAddress!.space && addr.id === rel.targetAddress!.id) ||
+          (n.v.address.space === rel.targetAddress!.space && n.v.address.id === rel.targetAddress!.id)
+        );
       });
       if (targetNode) {
-        const targetY = targetNode.y + targetNode.h / 2;
-        arrows.push({
-          kind: "stack-to-stack",
-          x1, y1,
-          x2: targetNode.x + targetNode.w,
-          y2: targetY,
-          color: statusColor(rel.status),
-          dash: statusDash(rel.status),
-          label: rel.pointerName,
-          stackIndex: stackArrowCount++,
-        });
+        pushStackToStackArrow(
+          `stack:${rel.pointerName}`,
+          srcNode,
+          targetNode,
+          x1,
+          y1,
+          ptrColor,
+          statusDash(rel.status),
+          rel.pointerName,
+        );
       }
     }
   }
+
+  // Struct member-originating pointer arrows & pointer-array element arrows
+  for (const srcNode of stackNodes) {
+    if (srcNode.isStruct && srcNode.structLayout) {
+      for (const row of srcNode.structLayout.rows) {
+        if (row.kind !== "pointer") continue;
+        const { x: x1, y: y1 } = getStructMemberAnchor(srcNode.x, srcNode.y, srcNode.w, row);
+        const edgeStatus: PointerRelationship["status"] = row.target
+          ? row.target.space === "heap" &&
+            heapNodes.some((n) => n.b.address.id === row.target!.id && !n.b.active)
+            ? "freed"
+            : "valid"
+          : "null";
+        const edgeColor = getStackPointerColor(row.path, edgeStatus);
+
+        if (row.target === null) {
+          arrows.push({
+            id: `member-null:${row.path}`,
+            kind: "null",
+            x1,
+            y1,
+            x2: nullNodeX,
+            y2: nullNodeY + NULL_NODE_H / 2,
+            color: edgeColor,
+            dash: undefined,
+            label: row.path,
+          });
+          continue;
+        }
+
+        if (row.target.space === "heap") {
+          const heapNode = heapNodes.find((n) => n.b.address.id === row.target!.id);
+          if (heapNode) {
+            const isFreed = !heapNode.b.active;
+            const stackIdx = stackArrowCount++;
+            const customPath = routeStackToHeap(x1, y1, heapNode, heapNodes, stackIdx);
+            arrows.push({
+              id: `member-heap:${row.path}`,
+              kind: "stack-to-heap",
+              x1,
+              y1,
+              x2: heapNode.x,
+              y2: heapNode.y + heapNode.h / 2,
+              color: isFreed ? statusColor("freed") : edgeColor,
+              dash: isFreed ? statusDash("freed") : undefined,
+              label: row.path,
+              stackIndex: stackIdx,
+              customPath,
+            });
+          }
+          continue;
+        }
+
+        if (row.target.space === "stack") {
+          const targetNode = stackNodes.find(
+            (n) =>
+              (n.canonicalAddr.space === row.target!.space && n.canonicalAddr.id === row.target!.id) ||
+              (n.v.address.space === row.target!.space && n.v.address.id === row.target!.id),
+          );
+          if (targetNode) {
+            pushStackToStackArrow(
+              `member:${row.path}`,
+              srcNode,
+              targetNode,
+              x1,
+              y1,
+              edgeColor,
+              undefined,
+              row.path,
+            );
+          }
+        }
+      }
+    } else if (srcNode.v.value.kind === "array" && srcNode.v.value.type.includes("*")) {
+      // Array of pointers (e.g. struct Node *ptr[3]): emit arrows from array card to each target
+      const vals = srcNode.v.value.values;
+      const total = vals.length;
+      vals.forEach((elem, elemIdx) => {
+        if (elem.kind !== "pointer" || !elem.target) return;
+        const elemId = `${srcNode.v.name}[${elemIdx}]`;
+        const x1 = srcNode.x + srcNode.w;
+        const y1 = srcNode.y + ((elemIdx + 1) / (total + 1)) * srcNode.h;
+        if (elem.target.space === "stack") {
+          const targetNode = stackNodes.find(
+            (n) =>
+              (n.canonicalAddr.space === elem.target!.space && n.canonicalAddr.id === elem.target!.id) ||
+              (n.v.address.space === elem.target!.space && n.v.address.id === elem.target!.id),
+          );
+          if (targetNode) {
+            pushStackToStackArrow(
+              `arrptr:${elemId}`,
+              srcNode,
+              targetNode,
+              x1,
+              y1,
+              getStackPointerColor(elemId, "valid"),
+              undefined,
+              elemId,
+            );
+          }
+        } else if (elem.target.space === "heap") {
+          const heapNode = heapNodes.find((n) => n.b.address.id === elem.target!.id);
+          if (heapNode) {
+            const stackIdx = stackArrowCount++;
+            const customPath = routeStackToHeap(x1, y1, heapNode, heapNodes, stackIdx);
+            arrows.push({
+              id: `arrptr-heap:${elemId}`,
+              kind: "stack-to-heap",
+              x1,
+              y1,
+              x2: heapNode.x,
+              y2: heapNode.y + heapNode.h / 2,
+              color: heapNode.b.active ? getStackPointerColor(elemId, "valid") : statusColor("freed"),
+              dash: heapNode.b.active ? undefined : statusDash("freed"),
+              label: elemId,
+              stackIndex: stackIdx,
+              customPath,
+            });
+          }
+        }
+      });
+    }
+  }
+
+  const svgW = (hasHeap || hasMatrixOrListGraphs)
+    ? Math.max(heapMaxX + 160, treeLayout.maxX + 160, graphMaxX + 160, matrixMaxX + 160, maxStackOutwardX + PAD)
+    : Math.max(stackNodeW + PAD * 2 + 60, maxStackOutwardX + PAD, 360);
+  const svgH = Math.max(
+    stackY,
+    maxStackOutwardY,
+    hasHeap ? heapEndY : 0,
+    matrixMaxY,
+    graphLayout.maxY,
+    hasCentralNull ? nullNodeY + NULL_NODE_H + PAD : 0,
+  ) + PAD + 30;
+
+  const resolveTargetLabel = (addr: Address | null): string => {
+    if (!addr) return "NULL";
+    const found = stackNodes.find(
+      (n) =>
+        (n.canonicalAddr.space === addr.space && n.canonicalAddr.id === addr.id) ||
+        (n.v.address.space === addr.space && n.v.address.id === addr.id),
+    );
+    if (found) return `→ ${found.v.name} (@${formatAddress(addr)})`;
+    return `→ @${formatAddress(addr)}`;
+  };
 
   const selectedRel = selected ? relationships.find((r) => r.pointerName === selected) : null;
   const selectedArray = selected ? arrays.find((a) => a.name === selected) : null;
@@ -907,6 +1224,8 @@ export function NewVisualizationPanel() {
                       isSelected={selected === arr.name}
                       onSelect={() => setSelected(selected === arr.name ? null : arr.name)}
                       getAccessHighlight={getAccessHighlight}
+                      structDefs={currentStep?.structDefs}
+                      resolveTargetLabel={resolveTargetLabel}
                     />
                   ))}
                 </div>
@@ -1216,7 +1535,7 @@ export function NewVisualizationPanel() {
               ))}
 
               {/* Connectors / Arrows */}
-              {arrows.map((a, i) => {
+              {arrows.map((a) => {
                 const markerId =
                   a.kind === "stack-to-heap" && a.color === STACK_TO_HEAP_COLOR
                     ? "arrow-stack-heap"
@@ -1241,7 +1560,7 @@ export function NewVisualizationPanel() {
 
                 return (
                   <path
-                    key={i}
+                    key={a.id}
                     d={pathD}
                     fill="none"
                     stroke={a.color}
@@ -1303,12 +1622,269 @@ export function NewVisualizationPanel() {
               ))}
 
               {/* Stack variable nodes */}
-              {stackNodes.map(({ x, y, w, h, v }) => {
+              {stackNodes.map(({ x, y, w, h, v, isStruct, canonicalAddr, structLayout }) => {
+                if (isStruct && v.value.kind === "pointer") {
+                  const structName = extractStructName(v.value.type);
+                  const addrStr = formatAddress(canonicalAddr);
+                  return (
+                    <g key={v.name} className="struct-object-card">
+                      <rect
+                        x={x}
+                        y={y}
+                        width={w}
+                        height={h}
+                        rx={6}
+                        fill="var(--color-surface-raised)"
+                        stroke="color-mix(in srgb, var(--color-accent) 45%, var(--color-border))"
+                        strokeWidth={1.2}
+                        opacity={0.96}
+                      />
+                      {/* Header separator */}
+                      <line
+                        x1={x}
+                        y1={y + STRUCT_HEADER_H}
+                        x2={x + w}
+                        y2={y + STRUCT_HEADER_H}
+                        stroke="var(--color-border)"
+                        strokeWidth={0.8}
+                      />
+                      {/* Struct instance name */}
+                      <text
+                        x={x + 8}
+                        y={y + 16}
+                        fill="var(--color-fg)"
+                        fontSize="12"
+                        fontWeight="600"
+                        fontFamily="var(--font-mono)"
+                      >
+                        {v.name}
+                      </text>
+                      {/* Struct type + address */}
+                      <text
+                        x={x + w - 8}
+                        y={y + 15}
+                        fill="var(--color-accent)"
+                        fontSize="9"
+                        fontWeight="600"
+                        fontFamily="var(--font-mono)"
+                        textAnchor="end"
+                      >
+                        {`struct ${structName} · @${addrStr}`}
+                      </text>
+
+                      {/* Struct member rows */}
+                      {structLayout?.rows.map((row) => {
+                        const rowY = y + row.yOffset;
+                        const indent = row.depth * 10;
+                        const hl = getAccessHighlight(row.addr);
+
+                        if (row.kind === "nested-header") {
+                          return (
+                            <g
+                              key={row.path}
+                              onClick={() => toggleStructPath(row.path)}
+                              style={{ cursor: "pointer" }}
+                            >
+                              <rect
+                                x={x + 4 + indent}
+                                y={rowY + 1}
+                                width={w - 8 - indent}
+                                height={row.height - 2}
+                                rx={3}
+                                fill="color-mix(in srgb, var(--color-accent) 10%, var(--color-surface))"
+                              />
+                              <text
+                                x={x + 8 + indent}
+                                y={rowY + 14}
+                                fill="var(--color-accent)"
+                                fontSize="9.5"
+                                fontWeight="600"
+                                fontFamily="var(--font-mono)"
+                              >
+                                {`${row.collapsed ? "▶" : "▼"} ${row.label}`}
+                              </text>
+                              <text
+                                x={x + w - 8}
+                                y={rowY + 14}
+                                fill="var(--color-fg-muted)"
+                                fontSize="8.5"
+                                fontFamily="var(--font-mono)"
+                                textAnchor="end"
+                              >
+                                {row.typeStr}
+                              </text>
+                            </g>
+                          );
+                        }
+
+                        if (row.kind === "array") {
+                          const cellW = Math.max(24, Math.floor((w - 16 - indent) / Math.max(1, Math.min(row.cols, 5))));
+                          const visibleCols = Math.min(row.cols, 5);
+                          return (
+                            <g key={row.path}>
+                              <text
+                                x={x + 8 + indent}
+                                y={rowY + 13}
+                                fill="var(--color-fg-muted)"
+                                fontSize="9"
+                                fontFamily="var(--font-mono)"
+                              >
+                                {`${row.label} (${row.typeStr})`}
+                              </text>
+                              {Array.from({ length: row.rows }).map((_, rIdx) =>
+                                Array.from({ length: visibleCols }).map((__, cIdx) => {
+                                  const idx = rIdx * row.cols + cIdx;
+                                  const elemVal = row.values[idx];
+                                  const cx = x + 8 + indent + cIdx * cellW;
+                                  const cy = rowY + 17 + rIdx * 24;
+                                  return (
+                                    <g key={`${rIdx}-${cIdx}`}>
+                                      <rect
+                                        x={cx}
+                                        y={cy}
+                                        width={cellW - 2}
+                                        height={21}
+                                        rx={2}
+                                        fill="var(--color-surface)"
+                                        stroke="var(--color-border)"
+                                        strokeWidth={0.7}
+                                      />
+                                      <text
+                                        x={cx + (cellW - 2) / 2}
+                                        y={cy + 9}
+                                        fill="var(--color-fg-muted)"
+                                        fontSize="7"
+                                        fontFamily="var(--font-mono)"
+                                        textAnchor="middle"
+                                      >
+                                        {row.is2D ? `[${rIdx}][${cIdx}]` : `[${idx}]`}
+                                      </text>
+                                      <text
+                                        x={cx + (cellW - 2) / 2}
+                                        y={cy + 18}
+                                        fill="var(--color-fg)"
+                                        fontSize="8.5"
+                                        fontWeight="600"
+                                        fontFamily="var(--font-mono)"
+                                        textAnchor="middle"
+                                      >
+                                        {elemVal ? truncateString(formatExecutionValue(elemVal), 6) : "0"}
+                                      </text>
+                                    </g>
+                                  );
+                                }),
+                              )}
+                            </g>
+                          );
+                        }
+
+                        if (row.kind === "pointer") {
+                          const targetNode = row.target
+                            ? stackNodes.find(
+                                (n) =>
+                                  (n.canonicalAddr.space === row.target!.space &&
+                                    n.canonicalAddr.id === row.target!.id) ||
+                                  (n.v.address.space === row.target!.space &&
+                                    n.v.address.id === row.target!.id),
+                              )
+                            : undefined;
+                          const targetText =
+                            row.target === null
+                              ? "NULL"
+                              : targetNode
+                                ? `→ ${targetNode.v.name}`
+                                : `→ ${formatAddress(row.target)}`;
+                          const ptrColor = getStackPointerColor(row.path, row.target ? "valid" : "null");
+                          return (
+                            <g key={row.path}>
+                              {hl && (
+                                <rect
+                                  x={x + 4 + indent}
+                                  y={rowY + 1}
+                                  width={w - 8 - indent}
+                                  height={row.height - 2}
+                                  rx={3}
+                                  fill={hl === "write" ? "rgba(245,158,11,0.14)" : "rgba(34,211,238,0.14)"}
+                                />
+                              )}
+                              <text
+                                x={x + 8 + indent}
+                                y={rowY + 14}
+                                fill="var(--color-fg)"
+                                fontSize="9.5"
+                                fontFamily="var(--font-mono)"
+                              >
+                                {truncateString(row.label, 14)}
+                              </text>
+                              <text
+                                x={x + w - 10}
+                                y={rowY + 14}
+                                fill={ptrColor}
+                                fontSize="9.5"
+                                fontWeight="600"
+                                fontFamily="var(--font-mono)"
+                                textAnchor="end"
+                              >
+                                {truncateString(targetText, 14)}
+                              </text>
+                              <circle
+                                cx={x + w}
+                                cy={rowY + row.height / 2}
+                                r={3.5}
+                                fill={ptrColor}
+                                stroke="var(--color-surface-raised)"
+                                strokeWidth={1.2}
+                              />
+                            </g>
+                          );
+                        }
+
+                        // Scalar row
+                        return (
+                          <g key={row.path}>
+                            {hl && (
+                              <rect
+                                x={x + 4 + indent}
+                                y={rowY + 1}
+                                width={w - 8 - indent}
+                                height={row.height - 2}
+                                rx={3}
+                                fill={hl === "write" ? "rgba(245,158,11,0.14)" : "rgba(34,211,238,0.14)"}
+                              />
+                            )}
+                            <text
+                              x={x + 8 + indent}
+                              y={rowY + 14}
+                              fill="var(--color-fg-muted)"
+                              fontSize="9.5"
+                              fontFamily="var(--font-mono)"
+                            >
+                              {truncateString(`${row.label} (${row.typeStr})`, 18)}
+                            </text>
+                            <text
+                              x={x + w - 8}
+                              y={rowY + 14}
+                              fill={hl === "write" ? "#fbbf24" : "var(--color-fg)"}
+                              fontSize="10"
+                              fontWeight="600"
+                              fontFamily="var(--font-mono)"
+                              textAnchor="end"
+                            >
+                              {truncateString(row.valueStr, 10)}
+                            </text>
+                          </g>
+                        );
+                      })}
+                    </g>
+                  );
+                }
+
                 const isPointer = v.value.kind === "pointer";
                 const isArray = v.isArray || v.value.kind === "array";
                 const canSelect = isPointer || isArray;
                 const isSelected = selected === v.name;
                 const rel = relationships.find((r) => r.pointerName === v.name);
+                const stackPtrColor = getStackPointerColor(v.name, rel?.status ?? "valid");
 
                 return (
                   <g
@@ -1332,7 +1908,7 @@ export function NewVisualizationPanel() {
                         isSelected
                           ? "var(--color-accent)"
                           : isPointer
-                          ? statusColor(rel?.status ?? "valid")
+                          ? stackPtrColor
                           : isArray
                           ? "color-mix(in srgb, var(--color-accent) 35%, var(--color-border))"
                           : "var(--color-border)"
@@ -1405,7 +1981,7 @@ export function NewVisualizationPanel() {
                           : isPointer && rel?.targetRegion === "heap" && rel?.status === "valid"
                           ? STACK_TO_HEAP_COLOR
                           : isPointer
-                          ? statusColor(rel?.status ?? "valid")
+                          ? stackPtrColor
                           : "var(--color-fg-muted)"
                       }
                       fontSize="10"
@@ -1442,7 +2018,7 @@ export function NewVisualizationPanel() {
                         fill={
                           rel?.targetRegion === "heap" && rel?.status === "valid"
                             ? STACK_TO_HEAP_COLOR
-                            : statusColor(rel?.status ?? "valid")
+                            : stackPtrColor
                         }
                         stroke="var(--color-surface-raised)"
                         strokeWidth={1.5}
@@ -1890,13 +2466,99 @@ function ArrayDSCard({
   isSelected,
   onSelect,
   getAccessHighlight,
+  structDefs,
+  resolveTargetLabel,
 }: {
   arr: ArrayEntry;
   isSelected?: boolean;
   onSelect?: () => void;
   getAccessHighlight: (addr?: Address) => "read" | "write" | null;
+  structDefs?: Record<string, import("../../interpreter/types").StructDefinition>;
+  resolveTargetLabel?: (addr: Address | null) => string;
 }) {
   const baseAddr = arr.address;
+  const isStructArray = /^struct\s+\w+\[/.test(arr.value.type);
+  const structName = isStructArray ? extractStructName(arr.value.type) : "";
+  const structDef = isStructArray ? structDefs?.[structName] : undefined;
+  const slotStride = structDef?.slotCount ?? 1;
+  const [collapsedElems, setCollapsedElems] = useState<Set<number>>(() => new Set());
+  const toggleElem = (e: React.MouseEvent, idx: number) => {
+    e.stopPropagation();
+    setCollapsedElems((prev) => {
+      const next = new Set(prev);
+      if (next.has(idx)) next.delete(idx);
+      else next.add(idx);
+      return next;
+    });
+  };
+
+  const renderStructElement = (idx: number, label: string) => {
+    const elemOffset = idx * slotStride;
+    const elemAddr: Address | undefined = baseAddr
+      ? { space: baseAddr.space, id: baseAddr.id, slot: baseAddr.slot + elemOffset }
+      : undefined;
+    const isCollapsed = collapsedElems.has(idx);
+    const elemLayout =
+      structDef && elemAddr
+        ? buildStructVisualRows(
+            structDef,
+            arr.value.values.slice(elemOffset, elemOffset + slotStride),
+            elemAddr,
+            structDefs,
+            new Set(),
+            `${arr.name}${label}`,
+          )
+        : null;
+
+    return (
+      <div
+        key={idx}
+        className="flex flex-col rounded border border-border bg-surface px-2.5 py-1.5 font-mono min-w-[140px]"
+      >
+        <div
+          onClick={(e) => toggleElem(e, idx)}
+          className="flex items-center justify-between gap-2 text-[10px] border-b border-border/60 pb-1 mb-1 cursor-pointer"
+        >
+          <span className="font-semibold text-accent">
+            {isCollapsed ? "▶" : "▼"} {label}
+          </span>
+          <span className="text-fg-muted">struct {structName}</span>
+          {elemAddr && <span className="text-fg-muted/80">@{formatAddress(elemAddr)}</span>}
+        </div>
+        {!isCollapsed && elemLayout && (
+          <div className="flex flex-col gap-0.5 text-[11px]">
+            {elemLayout.rows.map((r) => (
+              <div key={r.path} className="flex items-center justify-between gap-2">
+                <span className="text-fg-muted">{r.label}</span>
+                <span className="text-fg font-semibold">
+                  {r.kind === "scalar"
+                    ? r.valueStr
+                    : r.kind === "pointer"
+                      ? resolveTargetLabel
+                        ? resolveTargetLabel(r.target)
+                        : r.target
+                          ? `@${formatAddress(r.target)}`
+                          : "NULL"
+                      : r.typeStr}
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  const renderGenericValue = (elem: ExecutionValue) => {
+    if (elem.kind === "pointer") {
+      return resolveTargetLabel
+        ? resolveTargetLabel(elem.target)
+        : elem.target
+          ? `@${formatAddress(elem.target)}`
+          : "NULL";
+    }
+    return formatExecutionValue(elem);
+  };
 
   return (
     <div
@@ -1939,7 +2601,9 @@ function ArrayDSCard({
       {/* Array Body: 1D or 2D */}
       {!arr.is2D ? (
         <div className="flex flex-wrap gap-2">
-          {arr.value.values.map((elem, i) => {
+          {isStructArray
+            ? Array.from({ length: arr.value.length }).map((_, i) => renderStructElement(i, `[${i}]`))
+            : arr.value.values.map((elem, i) => {
             const slotAddr: Address | undefined = baseAddr
               ? { space: baseAddr.space, id: baseAddr.id, slot: i }
               : undefined;
@@ -1974,7 +2638,7 @@ function ArrayDSCard({
                 </div>
                 <div className="my-0.5 text-xs font-semibold">
                   <span className="text-fg-muted text-[10px] mr-1">[{i}] =</span>
-                  <span className={valColor}>{formatExecutionValue(elem)}</span>
+                  <span className={valColor}>{renderGenericValue(elem)}</span>
                 </div>
               </div>
             );
@@ -1990,6 +2654,9 @@ function ArrayDSCard({
               <div className="flex flex-wrap gap-2">
                 {Array.from({ length: arr.cols }).map((_, c) => {
                   const slotIndex = r * arr.cols + c;
+                  if (isStructArray) {
+                    return renderStructElement(slotIndex, `[${r}][${c}]`);
+                  }
                   const elem = arr.value.values[slotIndex] ?? { kind: "scalar", type: "int", value: 0 };
                   const slotAddr: Address | undefined = baseAddr
                     ? { space: baseAddr.space, id: baseAddr.id, slot: slotIndex }
@@ -2024,7 +2691,7 @@ function ArrayDSCard({
                         )}
                       </div>
                       <div className="my-0.5 text-xs font-semibold">
-                        <span className={valColor}>{formatExecutionValue(elem)}</span>
+                        <span className={valColor}>{renderGenericValue(elem)}</span>
                       </div>
                     </div>
                   );
