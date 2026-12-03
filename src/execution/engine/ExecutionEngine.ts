@@ -61,9 +61,14 @@ function toPlainValue(value: CValue, memory?: MemoryModel, includeStructValues =
         structValues = slotVals.map((v) => toPlainValue(v, memory, false));
       }
     }
+    const baseTypeStr = formatPointerType(value.pointerType.pointee);
+    const pointerTypeStr =
+      value.dimensions && value.dimensions.length > 1
+        ? `${baseTypeStr.replace(/\s*\*$/, "")} (*)${value.dimensions.slice(1).map((d) => `[${d}]`).join("")}`
+        : baseTypeStr;
     return {
       kind: "pointer",
-      type: formatPointerType(value.pointerType.pointee),
+      type: pointerTypeStr,
       target: value.target,
       ...(structValues ? { structValues } : {}),
     };

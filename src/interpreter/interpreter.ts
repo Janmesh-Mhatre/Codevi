@@ -107,6 +107,17 @@ interface ResolvedDeclarator {
   type: CType | CPointerType | CStructPointee;
   arraySize?: number;
   dimensions?: number[];
+  pointerDimensions?: number[];
+}
+
+function unwrapParenthesizedDeclarator(node: SyntaxNode): SyntaxNode {
+  let current = node;
+  while (current.type === "parenthesized_declarator") {
+    const inner = namedChildren(current)[0];
+    if (!inner) break;
+    current = inner;
+  }
+  return current;
 }
 
 function resolveDeclarator(node: SyntaxNode, baseType: CType | CStructPointee): ResolvedDeclarator | null {
@@ -125,6 +136,7 @@ function resolveDeclarator(node: SyntaxNode, baseType: CType | CStructPointee): 
     return { ...resolved, type: { kind: "pointer", pointee: resolved.type } };
   }
   // Phase 6: array declarators — int arr[3]; int arr[2][3]; struct Node *arr[3];
+  // P1.2: pointer-to-array declarators — int (*ptr)[3]; int (*ptr)[2][3];
   if (node.type === "array_declarator") {
     const inner = node.childForFieldName("declarator");
     const sizeNode = node.childForFieldName("size");
@@ -134,6 +146,17 @@ function resolveDeclarator(node: SyntaxNode, baseType: CType | CStructPointee): 
     let size = 0;
     if (sizeNode && sizeNode.type === "number_literal") {
       size = parseInt(sizeNode.text, 10);
+    }
+    const isPointerToArray =
+      (inner.type === "parenthesized_declarator" &&
+        unwrapParenthesizedDeclarator(inner).type === "pointer_declarator") ||
+      resolved.pointerDimensions !== undefined;
+    if (isPointerToArray) {
+      return {
+        name: resolved.name,
+        type: resolved.type,
+        pointerDimensions: [...(resolved.pointerDimensions ?? []), size],
+      };
     }
     const dimensions = resolved.dimensions
       ? [...resolved.dimensions, size]
@@ -719,15 +742,19 @@ function sizeOfElementType(t: CType | CPointerType | CStructPointee, scope: Scop
   return scope.lookupStruct(t.name)?.byteSize ?? sizeOfType("int");
 }
 
-/** Phase 6.2: checks if a sizeof or type_descriptor node refers to a struct. */
+/** Phase 6.2: checks if a sizeof or type_descriptor node refers to a non-pointer struct type. */
 function sizeofStructName(node: SyntaxNode): string | null {
   const typeDescriptor = node.type === "type_descriptor" ? node : node.childForFieldName("type");
   if (!typeDescriptor) return null;
+  // `sizeof(struct Student *)` has an abstract_pointer_declarator — it's a pointer, not a struct.
+  const declarator = typeDescriptor.childForFieldName("declarator");
+  if (declarator?.type === "abstract_pointer_declarator") return null;
   const typeChild = typeDescriptor.childForFieldName("type");
   if (typeChild?.type === "struct_specifier") {
     return typeChild.childForFieldName("name")?.text ?? null;
   }
   for (const child of namedChildren(typeDescriptor)) {
+    if (child.type === "abstract_pointer_declarator") return null;
     if (child.type === "struct_specifier") {
       return child.childForFieldName("name")?.text ?? null;
     }
@@ -735,9 +762,125 @@ function sizeofStructName(node: SyntaxNode): string | null {
   return null;
 }
 
+/** P1.5: checks if a sizeof or type_descriptor node refers to a pointer type (e.g. `sizeof(struct Student *)` or `sizeof(int *)`). */
+function sizeofPointerPointee(node: SyntaxNode): CType | CPointerType | CStructPointee | null {
+  const typeDescriptor = node.type === "type_descriptor" ? node : node.childForFieldName("type");
+  if (!typeDescriptor) return null;
+  let declarator = typeDescriptor.childForFieldName("declarator");
+  if (!declarator) {
+    declarator = namedChildren(typeDescriptor).find((c) => c.type === "abstract_pointer_declarator") ?? null;
+  }
+  if (!declarator || declarator.type !== "abstract_pointer_declarator") return null;
+
+  const typeChild = typeDescriptor.childForFieldName("type") ?? namedChildren(typeDescriptor)[0];
+  let base: CType | CPointerType | CStructPointee;
+  if (typeChild?.type === "struct_specifier") {
+    const name = typeChild.childForFieldName("name")?.text;
+    if (!name) return null;
+    base = { kind: "struct", name };
+  } else {
+    base = mapPrimitiveType(typeChild?.text);
+  }
+
+  // Handle multi-level pointers like `sizeof(int **)`
+  let current: SyntaxNode | null = declarator;
+  let depth = 0;
+  while (current && current.type === "abstract_pointer_declarator") {
+    depth++;
+    current = current.childForFieldName("declarator") ?? namedChildren(current).find((c) => c.type === "abstract_pointer_declarator") ?? null;
+  }
+  let result: CType | CPointerType | CStructPointee = base;
+  for (let i = 1; i < depth; i++) {
+    result = { kind: "pointer", pointee: result };
+  }
+  return result;
+}
+
+function inferStructAllocation(
+  sizeNode: SyntaxNode,
+  totalBytes: number,
+  scope: Scope,
+): { structName: string; count: number; def: StructDefinition } | null {
+  if (sizeNode.type === "sizeof_expression") {
+    const structName = sizeofStructName(sizeNode);
+    if (!structName) return null;
+    const def = scope.lookupStruct(structName);
+    return def ? { structName, count: 1, def } : null;
+  }
+  if (sizeNode.type === "binary_expression" && sizeNode.childForFieldName("operator")?.text === "*") {
+    const left = sizeNode.childForFieldName("left")!;
+    const right = sizeNode.childForFieldName("right")!;
+    const sizeofSide =
+      left.type === "sizeof_expression" ? left : right.type === "sizeof_expression" ? right : null;
+    if (sizeofSide) {
+      const structName = sizeofStructName(sizeofSide);
+      if (!structName) return null;
+      const def = scope.lookupStruct(structName);
+      if (!def) return null;
+      const count = Math.max(1, Math.round(totalBytes / def.byteSize));
+      return { structName, count, def };
+    }
+  }
+  return null;
+}
+
+function inferPointerArrayAllocation(
+  sizeNode: SyntaxNode,
+  totalBytes: number,
+): { pointee: CType | CPointerType | CStructPointee; count: number } | null {
+  if (sizeNode.type === "sizeof_expression") {
+    const pointee = sizeofPointerPointee(sizeNode);
+    return pointee ? { pointee, count: 1 } : null;
+  }
+  if (sizeNode.type === "binary_expression" && sizeNode.childForFieldName("operator")?.text === "*") {
+    const left = sizeNode.childForFieldName("left")!;
+    const right = sizeNode.childForFieldName("right")!;
+    const sizeofSide =
+      left.type === "sizeof_expression" ? left : right.type === "sizeof_expression" ? right : null;
+    if (sizeofSide) {
+      const pointee = sizeofPointerPointee(sizeofSide);
+      if (!pointee) return null;
+      const count = Math.max(1, Math.round(totalBytes / sizeOfType("int")));
+      return { pointee, count };
+    }
+  }
+  return null;
+}
+
+function initializeHeapStructSlots(
+  address: Address,
+  def: StructDefinition,
+  count: number,
+  memory: MemoryModel,
+  startIndex = 0,
+): void {
+  for (let idx = startIndex; idx < count; idx++) {
+    const baseSlot = idx * def.slotCount;
+    for (const field of def.fields) {
+      const elemCount = field.arraySize ?? 1;
+      const fieldDefault =
+        typeof field.type === "string"
+          ? defaultValueForType(field.type)
+          : field.type.kind === "pointer"
+            ? defaultPointerValue(field.type.pointee)
+            : defaultValueForType("int");
+      for (let i = 0; i < elemCount; i++) {
+        const slotAddr = { ...address, slot: baseSlot + field.slotOffset + i };
+        memory.write(slotAddr, fieldDefault);
+        const fieldLabel = elemCount > 1 ? `${field.name}[${i}]` : field.name;
+        memory.setLabel(slotAddr, count > 1 ? `[${idx}].${fieldLabel}` : fieldLabel);
+      }
+    }
+  }
+}
+
 function* evaluateSizeof(node: SyntaxNode, scope: Scope, functions: Map<string, SyntaxNode>, callStack: RuntimeFrame[]): Step<CValue> {
   const typeDescriptor = node.childForFieldName("type");
   if (typeDescriptor) {
+    // P1.5: sizeof(struct Node *) or sizeof(int *) -> pointer size
+    if (sizeofPointerPointee(node)) {
+      return scalar("int", sizeOfType("int"));
+    }
     // Phase 6.2: sizeof(struct Node)
     const structName = sizeofStructName(node);
     if (structName) {
@@ -777,31 +920,29 @@ function* callMalloc(node: SyntaxNode, argNodes: SyntaxNode[], scope: Scope, fun
     throw new InterpreterError(`malloc() requires a positive size (got ${sizeValue.value})`, argNodes[0]);
   }
 
-  // Phase 6.2: check if malloc argument is sizeof(struct ...)
-  const structName = sizeofStructName(argNodes[0]);
-  if (structName) {
-    const def = scope.lookupStruct(structName);
-    if (def) {
-      const address = scope.memory.allocateHeap(def.slotCount, 4, "malloc", defaultValueForType("int"));
-      for (const field of def.fields) {
-        const count = field.arraySize ?? 1;
-        const fieldDefault = typeof field.type === "string"
-          ? defaultValueForType(field.type)
-          : field.type.kind === "pointer"
-            ? defaultPointerValue(field.type.pointee)
-            : defaultValueForType("int");
-        for (let i = 0; i < count; i++) {
-          scope.memory.write({ ...address, slot: field.slotOffset + i }, fieldDefault);
-          scope.memory.setLabel(
-            { ...address, slot: field.slotOffset + i },
-            count > 1 ? `${field.name}[${i}]` : field.name,
-          );
-        }
-      }
-      yield makeStep(node, "statement", callStack, scope, `malloc: allocated ${def.byteSize} bytes at ${formatAddress(address)}`);
-      const structPtr: CStructPointee = { kind: "struct", name: structName };
-      return pointerValue(structPtr, address);
+  // Phase 6.2 & P1.4: check if malloc argument is sizeof(struct ...) or n * sizeof(struct ...)
+  const structAlloc = inferStructAllocation(argNodes[0], sizeValue.value, scope);
+  if (structAlloc) {
+    const { structName, count, def } = structAlloc;
+    const totalSlots = count * def.slotCount;
+    const elemSize = Math.max(1, Math.round(def.byteSize / def.slotCount));
+    const address = scope.memory.allocateHeap(totalSlots, elemSize, "malloc", defaultValueForType("int"));
+    initializeHeapStructSlots(address, def, count, scope.memory);
+    yield makeStep(node, "statement", callStack, scope, `malloc: allocated ${count * def.byteSize} bytes at ${formatAddress(address)}`);
+    const structPtr: CStructPointee = { kind: "struct", name: structName };
+    return pointerValue(structPtr, address);
+  }
+
+  // P1.5: check if malloc argument is n * sizeof(T *) (dynamic pointer array)
+  const ptrAlloc = inferPointerArrayAllocation(argNodes[0], sizeValue.value);
+  if (ptrAlloc) {
+    const { pointee, count } = ptrAlloc;
+    const address = scope.memory.allocateHeap(count, sizeOfType("int"), "malloc", defaultPointerValue(pointee));
+    for (let i = 0; i < count; i++) {
+      scope.memory.setLabel({ ...address, slot: i }, `[${i}]`);
     }
+    yield makeStep(node, "statement", callStack, scope, `malloc: allocated ${count * sizeOfType("int")} bytes at ${formatAddress(address)}`);
+    return pointerValue({ kind: "pointer", pointee }, address);
   }
 
   const { slotCount, elementType } = inferAllocationShape(argNodes[0], sizeValue.value);
@@ -826,9 +967,34 @@ function* callCalloc(node: SyntaxNode, argNodes: SyntaxNode[], scope: Scope, fun
   if (countValue.value <= 0) {
     throw new InterpreterError(`calloc() requires a positive element count (got ${countValue.value})`, argNodes[0]);
   }
+  const sizeArgNode = argNodes[1];
+  // P1.4: calloc(n, sizeof(struct Type))
+  const structName = sizeArgNode.type === "sizeof_expression" ? sizeofStructName(sizeArgNode) : null;
+  if (structName) {
+    const def = scope.lookupStruct(structName);
+    if (def) {
+      const count = countValue.value;
+      const elemSize = Math.max(1, Math.round(def.byteSize / def.slotCount));
+      const address = scope.memory.allocateHeap(count * def.slotCount, elemSize, "calloc", defaultValueForType("int"));
+      initializeHeapStructSlots(address, def, count, scope.memory);
+      yield makeStep(node, "statement", callStack, scope, `calloc: allocated ${count} × ${def.byteSize} bytes (zero-initialized) at ${formatAddress(address)}`);
+      return pointerValue({ kind: "struct", name: structName }, address);
+    }
+  }
+  // P1.5: calloc(n, sizeof(T *))
+  const ptrPointee = sizeArgNode.type === "sizeof_expression" ? sizeofPointerPointee(sizeArgNode) : null;
+  if (ptrPointee) {
+    const count = countValue.value;
+    const address = scope.memory.allocateHeap(count, sizeOfType("int"), "calloc", defaultPointerValue(ptrPointee));
+    for (let i = 0; i < count; i++) {
+      scope.memory.setLabel({ ...address, slot: i }, `[${i}]`);
+    }
+    yield makeStep(node, "statement", callStack, scope, `calloc: allocated ${count} × ${sizeOfType("int")} bytes (zero-initialized) at ${formatAddress(address)}`);
+    return pointerValue({ kind: "pointer", pointee: ptrPointee }, address);
+  }
+
   // Infer element type from sizeof() if present, otherwise use the
   // numeric size value to determine the type.
-  const sizeArgNode = argNodes[1];
   const elementType = sizeArgNode.type === "sizeof_expression" ? sizeofElementType(sizeArgNode) : "int";
   const elementSize = sizeArgNode.type === "sizeof_expression" ? sizeOfType(elementType) : sizeArgValue.value;
   let address: Address;
@@ -850,7 +1016,26 @@ function* callRealloc(node: SyntaxNode, argNodes: SyntaxNode[], scope: Scope, fu
   if (isPointer(sizeValue)) throw new InterpreterError("realloc()'s second argument must be a number of bytes", argNodes[1]);
   if (isArray(sizeValue)) throw new InterpreterError("realloc()'s second argument must be a number of bytes, not an array", argNodes[1]);
 
-  const { slotCount, elementType } = inferAllocationShape(argNodes[1], sizeValue.value);
+  const structAlloc = inferStructAllocation(argNodes[1], sizeValue.value, scope);
+  const ptrAlloc = structAlloc ? null : inferPointerArrayAllocation(argNodes[1], sizeValue.value);
+  const fallbackShape = inferAllocationShape(argNodes[1], sizeValue.value);
+  const slotCount = structAlloc
+    ? structAlloc.count * structAlloc.def.slotCount
+    : ptrAlloc
+      ? ptrAlloc.count
+      : fallbackShape.slotCount;
+  const elementSize = structAlloc
+    ? Math.max(1, Math.round(structAlloc.def.byteSize / structAlloc.def.slotCount))
+    : sizeOfType(ptrAlloc ? "int" : fallbackShape.elementType);
+  const resultPointee: CType | CPointerType | CStructPointee = structAlloc
+    ? { kind: "struct", name: structAlloc.structName }
+    : ptrAlloc
+      ? { kind: "pointer", pointee: ptrAlloc.pointee }
+      : pointerArg.pointerType.pointee;
+  const fillVal = ptrAlloc
+    ? defaultPointerValue(ptrAlloc.pointee)
+    : defaultValueForType(structAlloc ? "int" : fallbackShape.elementType);
+
   const oldTarget = pointerArg.target;
 
   // realloc(NULL, size) is equivalent to malloc(size) per the C standard.
@@ -860,12 +1045,17 @@ function* callRealloc(node: SyntaxNode, argNodes: SyntaxNode[], scope: Scope, fu
     }
     let newAddress: Address;
     try {
-      newAddress = scope.memory.allocateHeap(slotCount, sizeOfType(elementType), "realloc", defaultValueForType(elementType));
+      newAddress = scope.memory.allocateHeap(slotCount, elementSize, "realloc", fillVal);
     } catch (error) {
       throw new InterpreterError(error instanceof Error ? error.message : String(error), node);
     }
-    yield makeStep(node, "statement", callStack, scope, `realloc(NULL, ...): allocated ${slotCount * sizeOfType(elementType)} bytes at ${formatAddress(newAddress)}`);
-    return pointerValue(elementType, newAddress);
+    if (structAlloc) {
+      initializeHeapStructSlots(newAddress, structAlloc.def, structAlloc.count, scope.memory);
+    } else if (ptrAlloc) {
+      for (let i = 0; i < ptrAlloc.count; i++) scope.memory.setLabel({ ...newAddress, slot: i }, `[${i}]`);
+    }
+    yield makeStep(node, "statement", callStack, scope, `realloc(NULL, ...): allocated ${slotCount * elementSize} bytes at ${formatAddress(newAddress)}`);
+    return pointerValue(resultPointee, newAddress);
   }
 
   const oldValues = scope.memory.slotValues(oldTarget);
@@ -875,16 +1065,21 @@ function* callRealloc(node: SyntaxNode, argNodes: SyntaxNode[], scope: Scope, fu
   let newAddress: Address;
   try {
     scope.memory.free(oldTarget);
-    newAddress = scope.memory.allocateHeap(slotCount, sizeOfType(elementType), "realloc", defaultValueForType(elementType));
+    newAddress = scope.memory.allocateHeap(slotCount, elementSize, "realloc", fillVal);
   } catch (error) {
     throw new InterpreterError(error instanceof Error ? error.message : String(error), node);
+  }
+  if (structAlloc) {
+    initializeHeapStructSlots(newAddress, structAlloc.def, structAlloc.count, scope.memory);
+  } else if (ptrAlloc) {
+    for (let i = 0; i < ptrAlloc.count; i++) scope.memory.setLabel({ ...newAddress, slot: i }, `[${i}]`);
   }
   // Preserve overlapping contents, matching real realloc's copy-on-grow/shrink behavior.
   for (let i = 0; i < Math.min(oldValues.length, slotCount); i++) {
     scope.memory.write({ ...newAddress, slot: i }, oldValues[i]);
   }
-  yield makeStep(node, "statement", callStack, scope, `realloc: resized ${formatAddress(oldTarget)} (${oldSize}B) → ${formatAddress(newAddress)} (${slotCount * sizeOfType(elementType)}B)`);
-  return pointerValue(elementType, newAddress);
+  yield makeStep(node, "statement", callStack, scope, `realloc: resized ${formatAddress(oldTarget)} (${oldSize}B) → ${formatAddress(newAddress)} (${slotCount * elementSize}B)`);
+  return pointerValue(resultPointee, newAddress);
 }
 
 function* callFree(node: SyntaxNode, argNodes: SyntaxNode[], scope: Scope, functions: Map<string, SyntaxNode>, callStack: RuntimeFrame[]): Step<CValue> {
@@ -904,17 +1099,39 @@ function* callFree(node: SyntaxNode, argNodes: SyntaxNode[], scope: Scope, funct
   return scalar("int", 0);
 }
 
-/** Reads through a pointer, with the three checks that make dereference
+/** Ensures `address` is within active allocation/array bounds before reading or writing through a pointer.
+ * One-past pointers (`slot === slotCount`) may be formed by pointer arithmetic, but must not be dereferenced. */
+function assertDereferenceInBounds(address: Address, scope: Scope, node: SyntaxNode): void {
+  if (address.space === "heap") {
+    const allocation = scope.memory.getAllocation(address);
+    if (!allocation || !allocation.active) {
+      throw new InterpreterError(`Use after free: ${formatAddress(address)} was already freed`, node);
+    }
+    if (address.slot < 0 || address.slot >= allocation.slotCount) {
+      throw new InterpreterError(
+        `Pointer dereference outside the bounds of the allocated block (${allocation.slotCount} element(s))`,
+        node,
+      );
+    }
+    return;
+  }
+  const stackArr = scope.memory.getStackArray(address);
+  if (stackArr && (address.slot < 0 || address.slot >= stackArr.slotCount)) {
+    throw new InterpreterError(
+      `Pointer dereference outside the bounds of the array (${stackArr.slotCount} element(s))`,
+      node,
+    );
+  }
+}
+
+/** Reads through a pointer, with the checks that make dereference
  * safe-to-fail-loudly rather than a silent wrong answer or a crash: not
- * NULL, points at a real (never-invalidated) location, and — for heap
- * targets — not freed. */
+ * NULL, points at an active in-bounds location (rejecting one-past and freed). */
 function dereference(pointer: CPointerValue, scope: Scope, node: SyntaxNode): CValue {
   if (pointer.target === null) {
     throw new InterpreterError("Null pointer dereference", node);
   }
-  if (pointer.target.space === "heap" && !scope.memory.isActiveHeapBlock(pointer.target)) {
-    throw new InterpreterError(`Use after free: ${formatAddress(pointer.target)} was already freed`, node);
-  }
+  assertDereferenceInBounds(pointer.target, scope, node);
   // Phase 6.2: if the pointer points to a multidimensional array (e.g. *matrix where matrix is 2D),
   // dereferencing it produces a pointer to the subarray with reduced dimensions (a row slice).
   if (pointer.dimensions && pointer.dimensions.length > 1) {
@@ -969,7 +1186,7 @@ function pointerArithmetic(pointer: CPointerValue, offset: number, scope: Scope,
         node,
       );
     }
-    if (newSlot < 0 || newSlot >= allocation.slotCount) {
+    if (newSlot < 0 || newSlot > allocation.slotCount) {
       throw new InterpreterError(
         `Pointer arithmetic moved outside the bounds of the allocated block (${allocation.slotCount} element(s))`,
         node,
@@ -981,7 +1198,7 @@ function pointerArithmetic(pointer: CPointerValue, offset: number, scope: Scope,
   // Phase 6: stack arrays
   const stackArr = scope.memory.getStackArray(pointer.target);
   if (stackArr) {
-    if (newSlot < 0 || newSlot >= stackArr.slotCount) {
+    if (newSlot < 0 || newSlot > stackArr.slotCount) {
       throw new InterpreterError(
         `Pointer arithmetic moved outside the bounds of the array (${stackArr.slotCount} element(s))`,
         node,
@@ -1853,13 +2070,25 @@ function* executeDeclaration(
       continue;
     }
 
-    // 3. Scalar or pointer variable declaration (`int x`, `struct Node *p`, `struct Node **pp`)
+    // 3. Scalar or pointer variable declaration (`int x`, `struct Node *p`, `struct Node **pp`, `int (*p)[3]`)
     const value = valueNode
       ? yield* evaluate(valueNode, scope, functions, callStack)
       : defaultForResolvedType(resolved.type);
+    const resolvedDims = (val: CPointerValue): number[] | undefined => {
+      if (!resolved.pointerDimensions || resolved.pointerDimensions.length === 0) {
+        return val.dimensions;
+      }
+      if (val.dimensions && val.dimensions.length > resolved.pointerDimensions.length) {
+        return val.dimensions;
+      }
+      if (val.dimensions && val.dimensions.length === resolved.pointerDimensions.length) {
+        return [1, ...val.dimensions];
+      }
+      return [1, ...resolved.pointerDimensions];
+    };
     const finalValue =
       typeof resolved.type !== "string" && resolved.type.kind === "pointer" && isPointer(value)
-        ? pointerValue(resolved.type.pointee, value.target, value.dimensions)
+        ? pointerValue(resolved.type.pointee, value.target, resolvedDims(value))
         : value;
     scope.declare(resolved.name, finalValue);
     if (finalValue.kind === "pointer") scope.memory.recordPointerAssign(resolved.name, finalValue.target);
@@ -1974,7 +2203,8 @@ function* evaluate(node: SyntaxNode, scope: Scope, functions: Map<string, Syntax
                 throw new InterpreterError("Invalid pointer subtraction: pointer refers to invalid or freed heap memory", node);
               }
             }
-            return scalar("int", left.target.slot - right.target.slot);
+            const stride = pointerStride(left, scope);
+            return scalar("int", Math.trunc((left.target.slot - right.target.slot) / stride));
           }
           // Relational comparison within same block or array.
           if (operator === "<" || operator === ">" || operator === "<=" || operator === ">=") {
@@ -2051,7 +2281,11 @@ function* evaluate(node: SyntaxNode, scope: Scope, functions: Map<string, Syntax
           if (scope.isStructVarName(argumentNode.text) && isPointer(existing)) {
             return existing;
           }
-          const pointeeType: CType | CPointerType | CStructPointee = existing.kind === "pointer" ? existing.pointerType : existing.kind === "array" ? existing.elementType : existing.type;
+          if (existing.kind === "array") {
+            const dims = existing.dimensions ?? [existing.length];
+            return pointerValue(existing.elementType, address, [1, ...dims]);
+          }
+          const pointeeType: CType | CPointerType | CStructPointee = existing.kind === "pointer" ? existing.pointerType : existing.type;
           return pointerValue(pointeeType, address);
         }
 
@@ -2130,9 +2364,7 @@ function* evaluate(node: SyntaxNode, scope: Scope, functions: Map<string, Syntax
         const pointer = yield* evaluate(pointerArgNode, scope, functions, callStack);
         if (!isPointer(pointer)) throw new InterpreterError("Cannot dereference a non-pointer value", targetLeftNode);
         if (pointer.target === null) throw new InterpreterError("Null pointer dereference", targetLeftNode);
-        if (pointer.target.space === "heap" && !scope.memory.isActiveHeapBlock(pointer.target)) {
-          throw new InterpreterError(`Use after free: ${formatAddress(pointer.target)} was already freed`, targetLeftNode);
-        }
+        assertDereferenceInBounds(pointer.target, scope, targetLeftNode);
         const right = yield* evaluate(rightNode, scope, functions, callStack);
         if (
           operator === "=" &&
@@ -2169,6 +2401,7 @@ function* evaluate(node: SyntaxNode, scope: Scope, functions: Map<string, Syntax
         }
         const target = pointerArithmetic(arrVal, idxVal.value, scope, node);
         if (target.target === null) throw new InterpreterError("Null pointer dereference in subscript assignment", node);
+        assertDereferenceInBounds(target.target, scope, node);
         const right = yield* evaluate(rightNode, scope, functions, callStack);
         if (
           operator === "=" &&
@@ -2232,7 +2465,7 @@ function* evaluate(node: SyntaxNode, scope: Scope, functions: Map<string, Syntax
       let newValue: CValue;
       if (operator === "=") {
         if (current && isPointer(current) && isPointer(right)) {
-          newValue = pointerValue(current.pointerType.pointee, right.target);
+          newValue = pointerValue(current.pointerType.pointee, right.target, right.dimensions ?? current.dimensions);
         } else {
           newValue = right;
         }
@@ -2386,18 +2619,14 @@ function* resolveFieldInfo(
     if (baseValue.target === null) {
       throw new InterpreterError("Null pointer dereference in field access (->)", node);
     }
-    if (baseValue.target.space === "heap" && !scope.memory.isActiveHeapBlock(baseValue.target)) {
-      throw new InterpreterError(
-        `Use after free: ${formatAddress(baseValue.target)} was already freed`,
-        node,
-      );
-    }
+    assertDereferenceInBounds(baseValue.target, scope, node);
     baseAddress = { space: baseValue.target.space, id: baseValue.target.id, slot: baseValue.target.slot };
   } else {
     // `var.field` — the variable itself is a pointer to the struct storage
     if (baseValue.target === null) {
       throw new InterpreterError("Invalid struct access (null)", node);
     }
+    assertDereferenceInBounds(baseValue.target, scope, node);
     baseAddress = { space: baseValue.target.space, id: baseValue.target.id, slot: baseValue.target.slot };
   }
 
