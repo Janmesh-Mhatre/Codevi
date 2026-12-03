@@ -117,6 +117,11 @@ export function getMarkerForColor(color: string): string {
   if (color.includes("f472b6")) return "arrow-pink";
   if (color.includes("38bdf8")) return "arrow-sky";
   if (color.includes("f59e0b")) return "arrow-amber";
+  if (color.includes("fb7185")) return "arrow-rose";
+  if (color.includes("2dd4bf")) return "arrow-teal";
+  if (color.includes("c084fc")) return "arrow-purple";
+  if (color.includes("a3e635")) return "arrow-lime";
+  if (color.includes("60a5fa")) return "arrow-blue";
   return "arrow-valid";
 }
 

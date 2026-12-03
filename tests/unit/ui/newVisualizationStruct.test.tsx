@@ -405,4 +405,64 @@ describe("P0.5Vi: Structure Visualization in NewVisualizationPanel", () => {
     expect(self.pathD).toContain("M 200");
     expect(self.maxX).toBeGreaterThan(200);
   });
+
+  it("14. renders a single shared central NULL indicator centered between STACK and HEAP for normal, struct member, pointer-to-pointer, and pointer array NULLs", async () => {
+    const steps = await runSteps(`
+      struct Node { int data; struct Node *next; struct Node *prev; };
+      int main() {
+        int *p = NULL;
+        int **pp = NULL;
+        struct Node n1 = {10, NULL, NULL};
+        struct Node *arr[2] = {&n1, NULL};
+        return 0;
+      }
+    `);
+    const step = [...steps].reverse().find((s) => s.callStack.length > 0)!;
+    const html = renderStep(step);
+
+    // Exactly ONE central NULL box (not duplicated per member/pointer)
+    const nullRectMatches = html.match(/<rect x="(\d+(?:\.\d+)?)" y="(\d+(?:\.\d+)?)" width="64" height="28"/g);
+    expect(nullRectMatches?.length).toBe(1);
+
+    // Central NULL box is placed in the STACK-HEAP corridor (x > 24 + 210 = 234)
+    const nullRectMatch = html.match(/<rect x="(\d+(?:\.\d+)?)" y="(\d+(?:\.\d+)?)" width="64" height="28"/);
+    expect(nullRectMatch).not.toBeNull();
+    expect(Number(nullRectMatch![1])).toBeGreaterThan(234);
+
+    // All 5 NULL pointers (p, pp, n1.next, n1.prev, arr[1]) + 1 valid pointer (arr[0]) render distinct paths
+    const paths = [...html.matchAll(/<path d="([^"]+)"[^>]*stroke="([^"]+)"/g)];
+    expect(paths.length).toBe(6);
+    expect(new Set(paths.map((m) => m[1])).size).toBe(6);
+  });
+
+  it("15. updates connection when pointer transitions NULL -> valid -> NULL", async () => {
+    const steps = await runSteps(`
+      struct Node { int data; };
+      int main() {
+        struct Node n1 = {10};
+        struct Node *ptr = NULL;
+        ptr = &n1;
+        ptr = NULL;
+        return 0;
+      }
+    `);
+    const nullSteps = steps.filter(
+      (s) => s.variables["ptr"]?.kind === "pointer" && s.variables["ptr"].target === null,
+    );
+    const validStep = steps.find(
+      (s) => s.variables["ptr"]?.kind === "pointer" && s.variables["ptr"].target !== null,
+    );
+    expect(nullSteps.length).toBeGreaterThanOrEqual(2);
+    expect(validStep).toBeDefined();
+
+    const htmlInitNull = renderStep(nullSteps[0]);
+    expect(htmlInitNull).toContain(">NULL</text>");
+
+    const htmlValid = renderStep(validStep!);
+    expect(htmlValid).not.toContain(">NULL</text>");
+    expect(htmlValid).toContain("→ n1");
+
+    const htmlBackToNull = renderStep(nullSteps[nullSteps.length - 1]);
+    expect(htmlBackToNull).toContain(">NULL</text>");
+  });
 });

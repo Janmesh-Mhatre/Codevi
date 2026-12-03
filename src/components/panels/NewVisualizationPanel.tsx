@@ -13,9 +13,13 @@ import {
   getFieldColor,
   getMarkerForColor,
   orderHeapBlocks,
-  routeStructureConnection,
-  POINTER_COLOR_PALETTE,
 } from "../../visualization/connectors/connectorRouting";
+import {
+  planPointerRoutes,
+  allocatePointerColors,
+  resolveSemanticColor,
+  type PointerConnectionIntent,
+} from "../../visualization/connectors/pointerRoutePlanner";
 import { detectPointerViewTrees } from "./pointerViewTreeLayout";
 import { detectPointerViewGraph } from "./pointerViewGraphLayout";
 import { detectGraphModels } from "../../visualization/detectors/graphDetector";
@@ -725,8 +729,16 @@ export function NewVisualizationPanel() {
   const hasStructNullMember = stackNodes.some(
     (n) => n.isStruct && n.structLayout?.rows.some((r) => r.kind === "pointer" && r.target === null),
   );
+  const hasPointerArrayNull = stackNodes.some(
+    (n) =>
+      !n.isStruct &&
+      n.v.value.kind === "array" &&
+      n.v.value.type.includes("*") &&
+      n.v.value.values.some((elem) => elem.kind === "pointer" && elem.target === null),
+  );
   const hasCentralNull =
     hasStructNullMember ||
+    hasPointerArrayNull ||
     relationships.some((r) => {
       if (r.status !== "null") return false;
       if (
@@ -749,49 +761,28 @@ export function NewVisualizationPanel() {
       return true;
     });
 
-  const nullNodeX = (hasHeap || hasMatrixOrListGraphs) && hasStack
-    ? PAD + stackNodeW + COL_GAP / 2 - NULL_NODE_W / 2
-    : PAD + stackNodeW / 2 - NULL_NODE_W / 2;
+  // Central NULL indicator: horizontally centered between STACK and HEAP, placed at the bottom
+  const nullNodeX = PAD + stackNodeW + COL_GAP / 2 - NULL_NODE_W / 2;
   const nullNodeY = Math.max(stackY, hasHeap ? heapEndY : 0, matrixMaxY) + 8;
 
-  // Deterministic color assignment by pointer identity across stack pointers & struct pointer members
-  const stackPointerColorMap = new Map<string, string>();
-  let ptrColorIdx = 0;
+  // Stable colour allocation by pointer identity across stack pointers & struct pointer members
+  const allPointerIds: string[] = [];
   for (const sn of stackNodes) {
     if (sn.isStruct && sn.structLayout) {
       for (const row of sn.structLayout.rows) {
-        if (row.kind === "pointer" && !stackPointerColorMap.has(row.path)) {
-          stackPointerColorMap.set(
-            row.path,
-            POINTER_COLOR_PALETTE[ptrColorIdx++ % POINTER_COLOR_PALETTE.length],
-          );
-        }
+        if (row.kind === "pointer") allPointerIds.push(row.path);
       }
-    } else if (sn.v.value.kind === "pointer" && !stackPointerColorMap.has(sn.v.name)) {
-      stackPointerColorMap.set(
-        sn.v.name,
-        POINTER_COLOR_PALETTE[ptrColorIdx++ % POINTER_COLOR_PALETTE.length],
-      );
+    } else if (sn.v.value.kind === "pointer") {
+      allPointerIds.push(sn.v.name);
     } else if (sn.v.value.kind === "array" && sn.v.value.type.includes("*")) {
-      sn.v.value.values.forEach((_, idx) => {
-        const elemId = `${sn.v.name}[${idx}]`;
-        if (!stackPointerColorMap.has(elemId)) {
-          stackPointerColorMap.set(
-            elemId,
-            POINTER_COLOR_PALETTE[ptrColorIdx++ % POINTER_COLOR_PALETTE.length],
-          );
-        }
-      });
+      sn.v.value.values.forEach((_, idx) => allPointerIds.push(`${sn.v.name}[${idx}]`));
     }
   }
+  const stackPointerColorMap = allocatePointerColors(allPointerIds);
   const getStackPointerColor = (
     pointerId: string,
     status: PointerRelationship["status"],
-  ): string => {
-    if (status === "null") return "var(--color-fg-muted)";
-    if (status === "freed" || status === "invalid") return "var(--color-danger)";
-    return stackPointerColorMap.get(pointerId) ?? "var(--color-accent)";
-  };
+  ): string => resolveSemanticColor(pointerId, status, stackPointerColorMap);
 
   // Arrow computation
   type Arrow = {
@@ -809,69 +800,13 @@ export function NewVisualizationPanel() {
     customPath?: string;
   };
   const arrows: Arrow[] = [];
+  const stackRouteIntents: PointerConnectionIntent[] = [];
   let stackArrowCount = 0;
   let heapArrowCount = 0;
   let maxStackOutwardX = stackX + stackNodeW + 60;
   let maxStackOutwardY = stackY;
   const seenConnectorKeys = new Set<string>();
   const edgePairCounts = new Map<string, number>();
-  const stackIncomingCounts = new Map<number, number>();
-
-  const pushStackToStackArrow = (
-    id: string,
-    srcNode: PlacedStackNode,
-    targetNode: PlacedStackNode,
-    x1: number,
-    y1: number,
-    color: string,
-    dash: string | undefined,
-    label: string,
-  ) => {
-    const srcIdx = stackNodes.indexOf(srcNode);
-    const tgtIdx = stackNodes.indexOf(targetNode);
-    const diff = tgtIdx - srcIdx;
-
-    const pairKey = `stack:${srcIdx}->${tgtIdx}`;
-    const pairCount = edgePairCounts.get(pairKey) ?? 0;
-    edgePairCounts.set(pairKey, pairCount + 1);
-
-    const incomingIdx = stackIncomingCounts.get(tgtIdx) ?? 0;
-    stackIncomingCounts.set(tgtIdx, incomingIdx + 1);
-    const spreadOffset =
-      incomingIdx === 0 ? 0 : (incomingIdx % 2 === 1 ? 1 : -1) * Math.ceil(incomingIdx / 2) * 8;
-    const rawY2 = targetNode.y + targetNode.h / 2 + spreadOffset;
-    const y2 = Math.min(targetNode.y + targetNode.h - 8, Math.max(targetNode.y + 8, rawY2));
-    const x2 = targetNode.x + targetNode.w;
-
-    const idx = stackArrowCount++;
-    const routed = routeStructureConnection(
-      srcNode,
-      targetNode,
-      x1,
-      y1,
-      x2,
-      y2,
-      idx,
-      pairCount,
-      diff,
-    );
-
-    maxStackOutwardX = Math.max(maxStackOutwardX, routed.maxX);
-    maxStackOutwardY = Math.max(maxStackOutwardY, routed.maxY);
-    arrows.push({
-      id,
-      kind: "stack-to-stack",
-      x1,
-      y1,
-      x2,
-      y2,
-      color,
-      dash,
-      label,
-      stackIndex: idx,
-      customPath: routed.pathD,
-    });
-  };
 
   for (const rel of relationships) {
     const isHeapSource = rel.pointerAddress?.space === "heap";
@@ -907,13 +842,22 @@ export function NewVisualizationPanel() {
         ) {
           continue;
         }
+        const heapNullCount = arrows.filter((a) => a.kind === "heap-to-null").length;
+        const spreadOffset =
+          heapNullCount === 0
+            ? 0
+            : (heapNullCount % 2 === 1 ? 1 : -1) * Math.ceil(heapNullCount / 2) * 5;
+        const y2Clamped = Math.min(
+          nullNodeY + NULL_NODE_H - 4,
+          Math.max(nullNodeY + 4, nullNodeY + NULL_NODE_H / 2 + spreadOffset),
+        );
         arrows.push({
           id: `heap-null:${srcKey}:${fieldName}`,
           kind: "heap-to-null",
           x1: srcHeapNode.x,
           y1: srcHeapNode.y + 44,
           x2: nullNodeX + NULL_NODE_W,
-          y2: nullNodeY + NULL_NODE_H / 2,
+          y2: y2Clamped,
           color: edgeColor,
           dash: undefined,
           label: rel.pointerName,
@@ -996,16 +940,17 @@ export function NewVisualizationPanel() {
 
     const x1 = srcNode.x + srcNode.w;
     const y1 = srcNode.y + srcNode.h / 2;
-    const ptrColor = getStackPointerColor(rel.pointerName, rel.status);
 
     if (rel.status === "null") {
-      arrows.push({
+      stackRouteIntents.push({
         id: `stack-null:${rel.pointerName}`,
-        kind: "null",
-        x1, y1,
-        x2: nullNodeX, y2: nullNodeY + NULL_NODE_H / 2,
-        color: ptrColor,
-        dash: undefined,
+        pointerId: rel.pointerName,
+        sourceId: srcNode.v.name,
+        targetId: "NULL",
+        sourceRect: srcNode,
+        targetRect: null,
+        sourceAnchorY: y1,
+        status: rel.status,
         label: rel.pointerName,
       });
       continue;
@@ -1040,21 +985,22 @@ export function NewVisualizationPanel() {
         );
       });
       if (targetNode) {
-        pushStackToStackArrow(
-          `stack:${rel.pointerName}`,
-          srcNode,
-          targetNode,
-          x1,
-          y1,
-          ptrColor,
-          statusDash(rel.status),
-          rel.pointerName,
-        );
+        stackRouteIntents.push({
+          id: `stack:${rel.pointerName}`,
+          pointerId: rel.pointerName,
+          sourceId: srcNode.v.name,
+          targetId: targetNode.v.name,
+          sourceRect: srcNode,
+          targetRect: targetNode,
+          sourceAnchorY: y1,
+          status: rel.status,
+          label: rel.pointerName,
+        });
       }
     }
   }
 
-  // Struct member-originating pointer arrows & pointer-array element arrows
+  // Stage A: Collect struct member-originating pointer intents & pointer-array element intents
   for (const srcNode of stackNodes) {
     if (srcNode.isStruct && srcNode.structLayout) {
       for (const row of srcNode.structLayout.rows) {
@@ -1066,18 +1012,18 @@ export function NewVisualizationPanel() {
             ? "freed"
             : "valid"
           : "null";
-        const edgeColor = getStackPointerColor(row.path, edgeStatus);
 
         if (row.target === null) {
-          arrows.push({
+          stackRouteIntents.push({
             id: `member-null:${row.path}`,
-            kind: "null",
-            x1,
-            y1,
-            x2: nullNodeX,
-            y2: nullNodeY + NULL_NODE_H / 2,
-            color: edgeColor,
-            dash: undefined,
+            pointerId: row.path,
+            sourceId: srcNode.v.name,
+            targetId: "NULL",
+            sourceRect: srcNode,
+            targetRect: null,
+            sourceAnchorX: x1,
+            sourceAnchorY: y1,
+            status: "null",
             label: row.path,
           });
           continue;
@@ -1096,7 +1042,7 @@ export function NewVisualizationPanel() {
               y1,
               x2: heapNode.x,
               y2: heapNode.y + heapNode.h / 2,
-              color: isFreed ? statusColor("freed") : edgeColor,
+              color: isFreed ? statusColor("freed") : getStackPointerColor(row.path, "valid"),
               dash: isFreed ? statusDash("freed") : undefined,
               label: row.path,
               stackIndex: stackIdx,
@@ -1113,28 +1059,45 @@ export function NewVisualizationPanel() {
               (n.v.address.space === row.target!.space && n.v.address.id === row.target!.id),
           );
           if (targetNode) {
-            pushStackToStackArrow(
-              `member:${row.path}`,
-              srcNode,
-              targetNode,
-              x1,
-              y1,
-              edgeColor,
-              undefined,
-              row.path,
-            );
+            stackRouteIntents.push({
+              id: `member:${row.path}`,
+              pointerId: row.path,
+              sourceId: srcNode.v.name,
+              targetId: targetNode.v.name,
+              sourceRect: srcNode,
+              targetRect: targetNode,
+              sourceAnchorX: x1,
+              sourceAnchorY: y1,
+              status: edgeStatus,
+              label: row.path,
+            });
           }
         }
       }
     } else if (srcNode.v.value.kind === "array" && srcNode.v.value.type.includes("*")) {
-      // Array of pointers (e.g. struct Node *ptr[3]): emit arrows from array card to each target
+      // Array of pointers (e.g. struct Node *ptr[3]): emit intents from array card to each target
       const vals = srcNode.v.value.values;
       const total = vals.length;
       vals.forEach((elem, elemIdx) => {
-        if (elem.kind !== "pointer" || !elem.target) return;
+        if (elem.kind !== "pointer") return;
         const elemId = `${srcNode.v.name}[${elemIdx}]`;
         const x1 = srcNode.x + srcNode.w;
         const y1 = srcNode.y + ((elemIdx + 1) / (total + 1)) * srcNode.h;
+        if (elem.target === null) {
+          stackRouteIntents.push({
+            id: `arrptr-null:${elemId}`,
+            pointerId: elemId,
+            sourceId: srcNode.v.name,
+            targetId: "NULL",
+            sourceRect: srcNode,
+            targetRect: null,
+            sourceAnchorX: x1,
+            sourceAnchorY: y1,
+            status: "null",
+            label: elemId,
+          });
+          return;
+        }
         if (elem.target.space === "stack") {
           const targetNode = stackNodes.find(
             (n) =>
@@ -1142,16 +1105,17 @@ export function NewVisualizationPanel() {
               (n.v.address.space === elem.target!.space && n.v.address.id === elem.target!.id),
           );
           if (targetNode) {
-            pushStackToStackArrow(
-              `arrptr:${elemId}`,
-              srcNode,
-              targetNode,
-              x1,
-              y1,
-              getStackPointerColor(elemId, "valid"),
-              undefined,
-              elemId,
-            );
+            stackRouteIntents.push({
+              id: `arrptr:${elemId}`,
+              pointerId: elemId,
+              sourceId: srcNode.v.name,
+              targetId: targetNode.v.name,
+              sourceRect: srcNode,
+              targetRect: targetNode,
+              sourceAnchorY: y1,
+              status: "valid",
+              label: elemId,
+            });
           }
         } else if (elem.target.space === "heap") {
           const heapNode = heapNodes.find((n) => n.b.address.id === elem.target!.id);
@@ -1177,17 +1141,61 @@ export function NewVisualizationPanel() {
     }
   }
 
-  const svgW = (hasHeap || hasMatrixOrListGraphs)
-    ? Math.max(heapMaxX + 160, treeLayout.maxX + 160, graphMaxX + 160, matrixMaxX + 160, maxStackOutwardX + PAD)
-    : Math.max(stackNodeW + PAD * 2 + 60, maxStackOutwardX + PAD, 360);
-  const svgH = Math.max(
-    stackY,
-    maxStackOutwardY,
-    hasHeap ? heapEndY : 0,
-    matrixMaxY,
-    graphLayout.maxY,
-    hasCentralNull ? nullNodeY + NULL_NODE_H + PAD : 0,
-  ) + PAD + 30;
+  // Stage B: Globally allocate non-conflicting routes for all stack & structure pointer intents
+  const nullRect = hasCentralNull
+    ? { x: nullNodeX, y: nullNodeY, w: NULL_NODE_W, h: NULL_NODE_H }
+    : null;
+  const globalStackPlan = planPointerRoutes(
+    stackRouteIntents,
+    stackNodes,
+    nullRect,
+    stackPointerColorMap,
+  );
+  for (const r of globalStackPlan.routes) {
+    arrows.push({
+      id: r.id,
+      kind: r.category === "null" ? "null" : "stack-to-stack",
+      x1: r.x1,
+      y1: r.y1,
+      x2: r.x2,
+      y2: r.y2,
+      color: r.color,
+      dash: r.dash,
+      label: r.label,
+      stackIndex: r.laneIndex,
+      customPath: r.pathD,
+    });
+  }
+  maxStackOutwardX = Math.max(maxStackOutwardX, globalStackPlan.bounds.maxX);
+  maxStackOutwardY = Math.max(maxStackOutwardY, globalStackPlan.bounds.maxY);
+
+  const svgW = Math.ceil(
+    hasHeap || hasMatrixOrListGraphs
+      ? Math.max(
+          heapMaxX + 160,
+          treeLayout.maxX + 160,
+          graphMaxX + 160,
+          matrixMaxX + 160,
+          maxStackOutwardX + PAD,
+          hasCentralNull ? nullNodeX + NULL_NODE_W + PAD : 0,
+        )
+      : Math.max(
+          stackNodeW + PAD * 2 + 60,
+          maxStackOutwardX + PAD,
+          hasCentralNull ? nullNodeX + NULL_NODE_W + PAD : 0,
+          360,
+        ),
+  );
+  const svgH = Math.ceil(
+    Math.max(
+      stackY,
+      maxStackOutwardY,
+      hasHeap ? heapEndY : 0,
+      matrixMaxY,
+      graphLayout.maxY,
+      hasCentralNull ? nullNodeY + NULL_NODE_H + PAD : 0,
+    ) + PAD + 30,
+  );
 
   const resolveTargetLabel = (addr: Address | null): string => {
     if (!addr) return "NULL";
@@ -1327,6 +1335,21 @@ export function NewVisualizationPanel() {
                 </marker>
                 <marker id="arrow-amber" viewBox="0 0 10 6" refX="9" refY="3" markerWidth="8" markerHeight="6" orient="auto-start-reverse">
                   <path d="M0,0 L10,3 L0,6 Z" fill="#f59e0b" />
+                </marker>
+                <marker id="arrow-rose" viewBox="0 0 10 6" refX="9" refY="3" markerWidth="8" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M0,0 L10,3 L0,6 Z" fill="#fb7185" />
+                </marker>
+                <marker id="arrow-teal" viewBox="0 0 10 6" refX="9" refY="3" markerWidth="8" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M0,0 L10,3 L0,6 Z" fill="#2dd4bf" />
+                </marker>
+                <marker id="arrow-purple" viewBox="0 0 10 6" refX="9" refY="3" markerWidth="8" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M0,0 L10,3 L0,6 Z" fill="#c084fc" />
+                </marker>
+                <marker id="arrow-lime" viewBox="0 0 10 6" refX="9" refY="3" markerWidth="8" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M0,0 L10,3 L0,6 Z" fill="#a3e635" />
+                </marker>
+                <marker id="arrow-blue" viewBox="0 0 10 6" refX="9" refY="3" markerWidth="8" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M0,0 L10,3 L0,6 Z" fill="#60a5fa" />
                 </marker>
                 <marker id="arrow-stack-heap" viewBox="0 0 10 6" refX="9" refY="3" markerWidth="8" markerHeight="6" orient="auto-start-reverse">
                   <path d="M0,0 L10,3 L0,6 Z" fill="#818cf8" />
