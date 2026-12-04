@@ -23,7 +23,29 @@ export interface CStructPointee {
 }
 export interface CPointerType {
   kind: "pointer";
-  pointee: CType | CPointerType | CStructPointee;
+  pointee: CType | CPointerType | CStructPointee | CFunctionPointerType | "void";
+  /** P2.2: true when the pointer itself is const-qualified (`int * const p`). */
+  isConst?: boolean;
+  /** P2.2: true when the pointed-to data is const-qualified (`const int *p`). */
+  pointeeConst?: boolean;
+}
+
+/** P2.6: Function signature and function pointer type/value representations. */
+export interface CFunctionSignature {
+  returnType: CType | CPointerType | CStructPointee | CFunctionPointerType | "void";
+  paramTypes: Array<CType | CPointerType | CStructPointee | CFunctionPointerType>;
+}
+
+export interface CFunctionPointerType {
+  kind: "function-pointer";
+  signature: CFunctionSignature;
+}
+
+export interface CFunctionPointerValue {
+  kind: "function-pointer";
+  pointerType: CFunctionPointerType;
+  /** Target function name in the interpreter's `functions` map, or null for NULL. */
+  functionName: string | null;
 }
 
 export interface CScalarValue {
@@ -52,7 +74,7 @@ export interface CPointerValue {
  * produces a pointer to its first element (array-to-pointer decay). */
 export interface CArrayValue {
   kind: "array";
-  elementType: CType | CPointerType | CStructPointee;
+  elementType: CType | CPointerType | CStructPointee | CFunctionPointerType;
   /** Base address — slot 0 of the array's contiguous storage. */
   baseAddress: Address;
   length: number;
@@ -60,10 +82,14 @@ export interface CArrayValue {
   dimensions?: number[];
 }
 
-export type CValue = CScalarValue | CPointerValue | CArrayValue;
+export type CValue = CScalarValue | CPointerValue | CArrayValue | CFunctionPointerValue;
 
 export function isPointer(value: CValue): value is CPointerValue {
   return value.kind === "pointer";
+}
+
+export function isFunctionPointer(value: CValue): value is CFunctionPointerValue {
+  return value.kind === "function-pointer";
 }
 
 export function isArray(value: CValue): value is CArrayValue {
@@ -78,11 +104,52 @@ export function scalar(type: CType, value: number): CScalarValue {
   return { kind: "scalar", type, value };
 }
 
-export function pointerValue(pointee: CType | CPointerType | CStructPointee, target: Address | null, dimensions?: number[]): CPointerValue {
-  return { kind: "pointer", pointerType: { kind: "pointer", pointee }, target, dimensions };
+export function functionPointerValue(
+  signature: CFunctionSignature,
+  functionName: string | null,
+): CFunctionPointerValue {
+  return {
+    kind: "function-pointer",
+    pointerType: { kind: "function-pointer", signature },
+    functionName,
+  };
 }
 
-export function arrayValue(elementType: CType | CPointerType | CStructPointee, baseAddress: Address, length: number, dimensions?: number[]): CArrayValue {
+export function formatFunctionPointerType(signature: CFunctionSignature): string {
+  const ret = formatPointerTypeOrBase(signature.returnType);
+  const params = signature.paramTypes.length === 0
+    ? "void"
+    : signature.paramTypes.map((p) => formatPointerTypeOrBase(p)).join(", ");
+  return `${ret} (*)(${params})`;
+}
+
+function formatPointerTypeOrBase(t: CType | CPointerType | CStructPointee | CFunctionPointerType | "void"): string {
+  if (typeof t === "string") return t;
+  if (t.kind === "struct") return `struct ${t.name}`;
+  if (t.kind === "function-pointer") return formatFunctionPointerType(t.signature);
+  return `${formatPointerTypeOrBase(t.pointee)}*`;
+}
+
+export function pointerValue(
+  pointee: CType | CPointerType | CStructPointee | CFunctionPointerType | "void",
+  target: Address | null,
+  dimensions?: number[],
+  qualifiers?: { isConst?: boolean; pointeeConst?: boolean },
+): CPointerValue {
+  return {
+    kind: "pointer",
+    pointerType: {
+      kind: "pointer",
+      pointee,
+      ...(qualifiers?.isConst ? { isConst: true } : {}),
+      ...(qualifiers?.pointeeConst ? { pointeeConst: true } : {}),
+    },
+    target,
+    dimensions,
+  };
+}
+
+export function arrayValue(elementType: CType | CPointerType | CStructPointee | CFunctionPointerType, baseAddress: Address, length: number, dimensions?: number[]): CArrayValue {
   return { kind: "array", elementType, baseAddress, length, dimensions };
 }
 
@@ -95,6 +162,7 @@ export class CRuntimeError extends Error {
 
 export function isTruthy(value: CValue): boolean {
   if (value.kind === "pointer") return value.target !== null;
+  if (value.kind === "function-pointer") return value.functionName !== null;
   if (value.kind === "array") return true; // arrays always decay to non-null pointers
   return value.value !== 0;
 }
@@ -203,9 +271,10 @@ export function comparePointers(operator: string, left: CPointerValue, right: CP
   throw new CRuntimeError(`"${operator}" is not supported between pointers — only == and != are`);
 }
 
-export function formatPointerType(type: CType | CPointerType | CStructPointee): string {
+export function formatPointerType(type: CType | CPointerType | CStructPointee | CFunctionPointerType | "void"): string {
   if (typeof type === "string") return `${type}*`;
   if (type.kind === "struct") return `struct ${type.name}*`;
+  if (type.kind === "function-pointer") return `${formatFunctionPointerType(type.signature)}*`;
   if (type.kind === "pointer") {
     if (typeof type.pointee === "string") return `${type.pointee}*`;
     if (type.pointee.kind === "struct") return `struct ${type.pointee.name}*`;
@@ -260,7 +329,7 @@ export function defaultValueForType(type: CType): CScalarValue {
  * limitations": dereferencing a default-initialized pointer in Codevi
  * always gives a clear null-dereference error rather than reading
  * whatever garbage a real uninitialized pointer would contain. */
-export function defaultPointerValue(pointee: CType | CPointerType | CStructPointee): CPointerValue {
+export function defaultPointerValue(pointee: CType | CPointerType | CStructPointee | CFunctionPointerType | "void"): CPointerValue {
   return pointerValue(pointee, null);
 }
 

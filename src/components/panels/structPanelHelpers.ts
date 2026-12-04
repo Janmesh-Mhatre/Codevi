@@ -20,9 +20,10 @@ export function getCanonicalStructAddress(
   return fallbackAddr;
 }
 
-function formatCType(t: StructFieldDefinition["type"]): string {
+function formatCType(t: StructFieldDefinition["type"] | "void"): string {
   if (typeof t === "string") return t;
   if (t.kind === "struct") return `struct ${t.name}`;
+  if (t.kind === "function-pointer") return "fn (*)(...)";
   return `${formatCType(t.pointee)} *`;
 }
 

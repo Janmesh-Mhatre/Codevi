@@ -36,8 +36,13 @@ This document provides a verified, comprehensive status of all language, runtime
 | Multi-variable Declarations | **Implemented** | `int a = 1, b = 2, *p = NULL;` supported in a single statement. |
 | Default Initialization | **Implemented** | Scalars default to `0`; pointers default to `NULL` (safe deterministic defaults). |
 | Fixed Bit-Width / Overflow | **Unsupported** | Real C 32/64-bit integer overflow and signed wrap-around are not simulated. |
-| Unions & Enums | **Unsupported** | `union` and `enum` are not supported. |
-| `typedef` | **Unsupported** | Type aliasing is not supported. |
+| Unions | **Implemented** | `union`, `typedef union`, shared `slotOffset = 0`, max member `sizeof`, active member tracking, `.` / `->` access, single-member/designated init. Inactive-member type punning uses simulated slot values rather than raw byte reinterpretation. |
+| Enums | **Unsupported** | `enum` is not supported. |
+| `typedef` | **Implemented** | Primitive, named/forward/anonymous struct/union, pointer/double-pointer, array, and function-pointer aliases; `sizeof` and lexical scope shadowing/conflict checks. |
+| Const-Qualified Pointers & Objects | **Implemented** | `const T *p`, `T * const p`, `const T * const p`, `const` structs/arrays, `const` function parameters, `const` typedef pointer aliases, and qualifier-discard diagnostics. |
+| `void *` & Explicit Casts | **Implemented** | Generic object pointers, `(T *)` pointer casts preserving target address, scalar casts, `NULL` conversions, and strict rejection of `void *` dereference and arithmetic. |
+| Memory-Copying (`memcpy`, `memmove`) | **Implemented** | Bounds-checked simulated slot-level copies across stack/heap primitives, arrays, structs, and unions; `memcpy` rejects overlapping regions while `memmove` supports them. |
+| Function Pointers | **Implemented** | Declarations, assignments, indirect calls (`op()`, `(*op)()`, `ops[i]()`, `s.op()`, `p->op()`), parameters, return values, arrays, `typedef`, and signature validation. |
 | General String Variables (`char[]`, `char*`) | **Unsupported** | String literals only work directly as arguments to `printf`/`puts`. Variables cannot hold strings. |
 
 ---

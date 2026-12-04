@@ -7,10 +7,14 @@ import {
   arrayValue,
   cBool,
   comparePointers,
+  CRuntimeError,
   defaultPointerValue,
   defaultValueForType,
+  formatFunctionPointerType,
   formatPointerType,
+  functionPointerValue,
   isArray,
+  isFunctionPointer,
   isPointer,
   isScalar,
   isTruthy,
@@ -18,6 +22,8 @@ import {
   parseNumberLiteral,
   pointerValue,
   scalar,
+  type CFunctionPointerType,
+  type CFunctionSignature,
   type CPointerType,
   type CPointerValue,
   type CScalarValue,
@@ -38,6 +44,7 @@ import {
   type StackFrameSnapshot,
   type StructDefinition,
   type StructFieldDefinition,
+  type TypedefDefinition,
 } from "./types";
 import {
   extractStringLiteralText,
@@ -104,10 +111,34 @@ function mapPrimitiveType(text: string | undefined): CType {
  * declarators; everything else leaves it undefined. */
 interface ResolvedDeclarator {
   name: string;
-  type: CType | CPointerType | CStructPointee;
+  type: CType | CPointerType | CStructPointee | CFunctionPointerType | "void";
   arraySize?: number;
   dimensions?: number[];
   pointerDimensions?: number[];
+  isConstVar?: boolean;
+}
+
+function hasConstQualifier(node: SyntaxNode | null | undefined): boolean {
+  if (!node) return false;
+  for (const child of node.children) {
+    if (child && child.type === "type_qualifier" && child.text === "const") {
+      return true;
+    }
+  }
+  return false;
+}
+
+function assertPointerQualifierCompatible(
+  expected: CPointerType,
+  actual: CPointerType,
+  node: SyntaxNode,
+): void {
+  if (!expected.pointeeConst && actual.pointeeConst) {
+    throw new InterpreterError(
+      "Incompatible pointer conversion: discards const qualifier from pointer target type",
+      node,
+    );
+  }
 }
 
 function unwrapParenthesizedDeclarator(node: SyntaxNode): SyntaxNode {
@@ -120,20 +151,110 @@ function unwrapParenthesizedDeclarator(node: SyntaxNode): SyntaxNode {
   return current;
 }
 
-function resolveDeclarator(node: SyntaxNode, baseType: CType | CStructPointee): ResolvedDeclarator | null {
-  if (node.type === "identifier" || node.type === "field_identifier") {
-    return { name: node.text, type: baseType };
+function parseParameterTypes(
+  paramListNode: SyntaxNode | null,
+  lookupTypedef: (name: string) => TypedefDefinition | undefined = () => undefined,
+): Array<CType | CPointerType | CStructPointee | CFunctionPointerType> {
+  if (!paramListNode) return [];
+  const paramNodes = namedChildren(paramListNode).filter((n) => n.type === "parameter_declaration");
+  const active = paramNodes.filter((p) => p.text.trim() !== "void");
+  const types: Array<CType | CPointerType | CStructPointee | CFunctionPointerType> = [];
+  for (const p of active) {
+    const typeNode = p.childForFieldName("type");
+    const declNode = p.childForFieldName("declarator");
+    const typeSpec = resolveBaseTypeNode(typeNode, lookupTypedef);
+    if (declNode) {
+      const resolved = resolveDeclarator(declNode, typeSpec.baseType, hasConstQualifier(p), lookupTypedef);
+      if (resolved && resolved.type !== "void") {
+        types.push(resolved.type);
+        continue;
+      }
+    }
+    if (typeSpec.baseType !== "void") {
+      types.push(typeSpec.baseType);
+    }
+  }
+  return types;
+}
+
+function resolveDeclarator(
+  node: SyntaxNode,
+  baseType: CType | CPointerType | CStructPointee | CFunctionPointerType | "void",
+  baseIsConst = false,
+  lookupTypedef: (name: string) => TypedefDefinition | undefined = () => undefined,
+): ResolvedDeclarator | null {
+  if (node.type === "identifier" || node.type === "field_identifier" || node.type === "type_identifier") {
+    // If baseType is already a pointer (e.g. `typedef int *IntPtr; const IntPtr ptr;`),
+    // `const` applies to the pointer itself (`isConst: true`), not the pointee!
+    if (baseIsConst && typeof baseType !== "string" && baseType.kind === "pointer") {
+      return {
+        name: node.text,
+        type: { ...baseType, isConst: true },
+        isConstVar: true,
+      };
+    }
+    return {
+      name: node.text,
+      type: baseType,
+      ...(baseIsConst ? { isConstVar: true } : {}),
+    };
   }
   if (node.type === "parenthesized_declarator") {
     const inner = namedChildren(node)[0];
-    return inner ? resolveDeclarator(inner, baseType) : null;
+    return inner ? resolveDeclarator(inner, baseType, baseIsConst, lookupTypedef) : null;
   }
-  if (node.type === "pointer_declarator") {
+  if (node.type === "pointer_declarator" || node.type === "abstract_pointer_declarator") {
     const inner = node.childForFieldName("declarator");
-    if (!inner) return null;
-    const resolved = resolveDeclarator(inner, baseType);
+    const ptrIsConst = hasConstQualifier(node);
+    if (!inner) {
+      if (node.type === "abstract_pointer_declarator") {
+        const isInnermostPtr = typeof baseType === "string" || baseType.kind !== "pointer";
+        return {
+          name: "",
+          type: {
+            kind: "pointer",
+            pointee: baseType as CType | CPointerType | CStructPointee | "void",
+            ...(ptrIsConst ? { isConst: true } : {}),
+            ...(isInnermostPtr && baseIsConst ? { pointeeConst: true } : {}),
+          },
+          isConstVar: ptrIsConst,
+        };
+      }
+      return null;
+    }
+    const resolved = resolveDeclarator(inner, baseType, baseIsConst, lookupTypedef);
     if (!resolved) return null;
-    return { ...resolved, type: { kind: "pointer", pointee: resolved.type } };
+    const isInnermostPtr = typeof resolved.type === "string" || resolved.type.kind !== "pointer";
+    const ptrType: CPointerType = {
+      kind: "pointer",
+      pointee: resolved.type as CType | CPointerType | CStructPointee | "void",
+      ...(ptrIsConst ? { isConst: true } : {}),
+      ...(isInnermostPtr && baseIsConst ? { pointeeConst: true } : {}),
+    };
+    return {
+      ...resolved,
+      type: ptrType,
+      isConstVar: ptrIsConst,
+    };
+  }
+  // P2.6: function pointer declarator — `int (*op)(int, int)` or `int (*ops[2])(int, int)`
+  if (node.type === "function_declarator") {
+    const inner = node.childForFieldName("declarator");
+    const paramList = node.childForFieldName("parameters");
+    if (!inner) return null;
+    const unwrappedInner = unwrapParenthesizedDeclarator(inner);
+    if (unwrappedInner.type !== "pointer_declarator") return null;
+    const ptrTarget = unwrappedInner.childForFieldName("declarator");
+    if (!ptrTarget) return null;
+    const paramTypes = parseParameterTypes(paramList, lookupTypedef);
+    const fnPtrType: CFunctionPointerType = {
+      kind: "function-pointer",
+      signature: {
+        returnType: baseType,
+        paramTypes,
+      },
+    };
+    return resolveDeclarator(ptrTarget, fnPtrType, false, lookupTypedef);
   }
   // Phase 6: array declarators — int arr[3]; int arr[2][3]; struct Node *arr[3];
   // P1.2: pointer-to-array declarators — int (*ptr)[3]; int (*ptr)[2][3];
@@ -141,7 +262,7 @@ function resolveDeclarator(node: SyntaxNode, baseType: CType | CStructPointee): 
     const inner = node.childForFieldName("declarator");
     const sizeNode = node.childForFieldName("size");
     if (!inner) return null;
-    const resolved = resolveDeclarator(inner, baseType);
+    const resolved = resolveDeclarator(inner, baseType, baseIsConst, lookupTypedef);
     if (!resolved) return null;
     let size = 0;
     if (sizeNode && sizeNode.type === "number_literal") {
@@ -171,27 +292,55 @@ function resolveDeclarator(node: SyntaxNode, baseType: CType | CStructPointee): 
       type: resolved.type,
       arraySize: totalSlots > 0 ? totalSlots : undefined,
       dimensions,
+      ...(resolved.isConstVar ? { isConstVar: true } : {}),
     };
   }
   return null;
 }
 
-function formatCType(t: CType | CPointerType | CStructPointee): string {
+function formatCType(t: CType | CPointerType | CStructPointee | CFunctionPointerType | "void"): string {
   if (typeof t === "string") return t;
   if (t.kind === "struct") return `struct ${t.name}`;
+  if (t.kind === "function-pointer") return formatFunctionPointerType(t.signature);
   return `${formatCType(t.pointee)}*`;
 }
 
+function functionSignaturesEqual(a: CFunctionSignature, b: CFunctionSignature): boolean {
+  if (formatCType(a.returnType) !== formatCType(b.returnType)) return false;
+  if (a.paramTypes.length !== b.paramTypes.length) return false;
+  for (let i = 0; i < a.paramTypes.length; i++) {
+    if (formatCType(a.paramTypes[i]) !== formatCType(b.paramTypes[i])) return false;
+  }
+  return true;
+}
+
+function assertFunctionSignatureCompatible(
+  expected: CFunctionSignature,
+  actual: CFunctionSignature,
+  node: SyntaxNode,
+): void {
+  if (!functionSignaturesEqual(expected, actual)) {
+    throw new InterpreterError(
+      `Incompatible function pointer signature: expected ${formatFunctionPointerType(expected)}, got ${formatFunctionPointerType(actual)}`,
+      node,
+    );
+  }
+}
+
 function pointerTypesCompatible(
-  expected: CType | CPointerType | CStructPointee,
-  actual: CType | CPointerType | CStructPointee,
+  expected: CType | CPointerType | CStructPointee | CFunctionPointerType | "void",
+  actual: CType | CPointerType | CStructPointee | CFunctionPointerType | "void",
 ): boolean {
+  if (expected === "void" || actual === "void") return true;
   if (typeof expected === "string" && typeof actual === "string") {
     return expected === actual;
   }
   if (typeof expected !== "string" && typeof actual !== "string") {
     if (expected.kind === "struct" && actual.kind === "struct") {
       return expected.name === actual.name;
+    }
+    if (expected.kind === "function-pointer" && actual.kind === "function-pointer") {
+      return functionSignaturesEqual(expected.signature, actual.signature);
     }
     if (expected.kind === "pointer" && actual.kind === "pointer") {
       return pointerTypesCompatible(expected.pointee, actual.pointee);
@@ -200,15 +349,20 @@ function pointerTypesCompatible(
   return false;
 }
 
-function defaultForResolvedType(type: CType | CPointerType | CStructPointee): CValue {
+function defaultForResolvedType(type: CType | CPointerType | CStructPointee | CFunctionPointerType | "void"): CValue {
+  if (type === "void") return scalar("int", 0);
   if (typeof type === "string") return defaultValueForType(type);
   if (type.kind === "struct") return scalar("int", 0); // struct variables aren't first-class values; placeholder
+  if (type.kind === "function-pointer") return functionPointerValue(type.signature, null);
   return defaultPointerValue(type.pointee);
 }
 
 function formatValue(value: CValue): string {
   if (value.kind === "pointer") {
     return value.target ? formatAddress(value.target) : "NULL";
+  }
+  if (value.kind === "function-pointer") {
+    return value.functionName ? `fn:${value.functionName}` : "NULL";
   }
   if (value.kind === "array") {
     const elemStr = formatCType(value.elementType);
@@ -230,6 +384,7 @@ interface UnwrappedFunctionDeclarator {
   paramListNode: SyntaxNode | null;
   isPointer: boolean;
   pointerDepth: number;
+  returnFnParamListNode?: SyntaxNode | null;
 }
 
 /** Unwraps pointer_declarator, parenthesized_declarator, and function_declarator
@@ -250,6 +405,15 @@ function unwrapFunctionDeclarator(node: SyntaxNode | null): UnwrappedFunctionDec
           name = innerDecl.text;
         } else {
           const innerUnwrapped = unwrapFunctionDeclarator(innerDecl);
+          if (innerUnwrapped.paramListNode) {
+            return {
+              name: innerUnwrapped.name,
+              paramListNode: innerUnwrapped.paramListNode,
+              isPointer: false,
+              pointerDepth: 0,
+              returnFnParamListNode: paramList,
+            };
+          }
           name = innerUnwrapped.name;
           if (innerUnwrapped.isPointer) {
             isPointer = true;
@@ -283,24 +447,94 @@ function unwrapFunctionDeclarator(node: SyntaxNode | null): UnwrappedFunctionDec
   return { name: null, paramListNode: null, isPointer, pointerDepth };
 }
 
+interface ResolvedTypeSpec {
+  baseType: CType | CPointerType | CStructPointee | CFunctionPointerType | "void";
+  arraySize?: number;
+  dimensions?: number[];
+  pointerDimensions?: number[];
+}
+
+function resolveBaseTypeNode(
+  typeNode: SyntaxNode | null,
+  lookupTypedef: (name: string) => TypedefDefinition | undefined,
+): ResolvedTypeSpec {
+  if (!typeNode) return { baseType: "int" };
+  if (typeNode.type === "primitive_type" && typeNode.text === "void") {
+    return { baseType: "void" };
+  }
+  if (typeNode.type === "struct_specifier" || typeNode.type === "union_specifier") {
+    const structName = typeNode.childForFieldName("name")?.text ?? "unknown";
+    return { baseType: { kind: "struct", name: structName } };
+  }
+  if (typeNode.type === "type_identifier") {
+    const td = lookupTypedef(typeNode.text);
+    if (!td) {
+      throw new InterpreterError(`Unknown type name "${typeNode.text}"`, typeNode);
+    }
+    return {
+      baseType: td.type,
+      arraySize: td.arraySize,
+      dimensions: td.dimensions,
+      pointerDimensions: td.pointerDimensions,
+    };
+  }
+  return { baseType: mapPrimitiveType(typeNode.text) };
+}
+
+function mergeResolvedWithTypedef(resolved: ResolvedDeclarator, typeSpec: ResolvedTypeSpec): ResolvedDeclarator {
+  if (typeSpec.arraySize !== undefined && typeSpec.dimensions) {
+    if (resolved.arraySize !== undefined && resolved.dimensions) {
+      return {
+        ...resolved,
+        arraySize: resolved.arraySize * typeSpec.arraySize,
+        dimensions: [...resolved.dimensions, ...typeSpec.dimensions],
+      };
+    }
+    return {
+      ...resolved,
+      arraySize: typeSpec.arraySize,
+      dimensions: [...typeSpec.dimensions],
+    };
+  }
+  if (typeSpec.pointerDimensions && !resolved.pointerDimensions) {
+    return {
+      ...resolved,
+      pointerDimensions: [...typeSpec.pointerDimensions],
+    };
+  }
+  return resolved;
+}
+
 function parseFunctionReturnType(
   fnNode: SyntaxNode,
   pointerDepth: number,
-): CType | CPointerType | CStructPointee | "void" {
+  lookupTypedef?: (name: string) => TypedefDefinition | undefined,
+  returnFnParamListNode?: SyntaxNode | null,
+): CType | CPointerType | CStructPointee | CFunctionPointerType | "void" {
   const typeNode = fnNode.childForFieldName("type");
   const typeText = typeNode?.text;
-  if (typeText === "void" && pointerDepth === 0) return "void";
+  if (typeText === "void" && pointerDepth === 0 && !returnFnParamListNode) return "void";
 
-  let baseType: CType | CStructPointee;
-  if (typeNode?.type === "struct_specifier") {
-    const structName = typeNode.childForFieldName("name")?.text ?? "unknown";
-    baseType = { kind: "struct", name: structName };
-  } else {
-    baseType = mapPrimitiveType(typeText);
+  const baseType = lookupTypedef
+    ? resolveBaseTypeNode(typeNode, lookupTypedef).baseType
+    : typeNode?.type === "struct_specifier" || typeNode?.type === "union_specifier"
+      ? ({ kind: "struct", name: typeNode.childForFieldName("name")?.text ?? "unknown" } as CStructPointee)
+      : typeText === "void"
+        ? "void"
+        : mapPrimitiveType(typeText);
+
+  if (returnFnParamListNode) {
+    return {
+      kind: "function-pointer",
+      signature: {
+        returnType: baseType,
+        paramTypes: parseParameterTypes(returnFnParamListNode, lookupTypedef),
+      },
+    };
   }
 
   if (pointerDepth > 0) {
-    let result: CPointerType = { kind: "pointer", pointee: baseType };
+    let result: CPointerType = { kind: "pointer", pointee: baseType as CType | CPointerType | CStructPointee | "void" };
     for (let i = 1; i < pointerDepth; i++) {
       result = { kind: "pointer", pointee: result };
     }
@@ -309,21 +543,104 @@ function parseFunctionReturnType(
   return baseType;
 }
 
+function extractFunctionSignature(
+  fnNode: SyntaxNode,
+  lookupTypedef: (name: string) => TypedefDefinition | undefined = () => undefined,
+): CFunctionSignature {
+  const declarator = fnNode.childForFieldName("declarator");
+  const unwrapped = unwrapFunctionDeclarator(declarator);
+  const returnType = parseFunctionReturnType(
+    fnNode,
+    unwrapped.pointerDepth,
+    lookupTypedef,
+    unwrapped.returnFnParamListNode,
+  );
+  const paramTypes = parseParameterTypes(unwrapped.paramListNode, lookupTypedef);
+  return { returnType, paramTypes };
+}
+
 function functionNameOf(fnNode: SyntaxNode): string | null {
   const declarator = fnNode.childForFieldName("declarator");
   return unwrapFunctionDeclarator(declarator).name;
 }
 
+function processTypeDefinition(
+  node: SyntaxNode,
+  structDefs: Map<string, StructDefinition>,
+  defineStruct: (name: string, def: StructDefinition) => void,
+  defineTypedef: (name: string, def: TypedefDefinition) => void,
+  lookupTypedef: (name: string) => TypedefDefinition | undefined,
+): void {
+  const typeNode = node.childForFieldName("type");
+  const typeId = typeNode?.id;
+  const declarators = namedChildren(node).filter(
+    (c) => (typeId === undefined || c.id !== typeId) && c.type !== "type_qualifier",
+  );
+
+  // If this typedef defines a struct (named or anonymous), parse and register it first.
+  let anonymousStructName: string | undefined;
+  const structSpec = findStructSpecifier(node);
+  if (structSpec) {
+    const firstDecl = declarators[0];
+    const firstResolved = firstDecl ? resolveDeclarator(firstDecl, "int") : null;
+    const fallbackName = firstResolved?.name;
+    const def = parseStructDefinition(structSpec, structDefs, lookupTypedef, fallbackName);
+    if (def) {
+      structDefs.set(def.name, def);
+      defineStruct(def.name, def);
+      if (!structSpec.childForFieldName("name")) {
+        anonymousStructName = def.name;
+      }
+    }
+  }
+
+  let typeSpec: ResolvedTypeSpec;
+  if (anonymousStructName) {
+    typeSpec = { baseType: { kind: "struct", name: anonymousStructName } };
+  } else {
+    typeSpec = resolveBaseTypeNode(typeNode, lookupTypedef);
+  }
+
+  for (const decl of declarators) {
+    const resolvedRaw = resolveDeclarator(decl, typeSpec.baseType, false, lookupTypedef);
+    if (!resolvedRaw) {
+      throw new InterpreterError(`Unsupported typedef declarator "${decl.text}"`, decl);
+    }
+    const resolved = mergeResolvedWithTypedef(resolvedRaw, typeSpec);
+    try {
+      defineTypedef(resolved.name, {
+        name: resolved.name,
+        type: resolved.type,
+        ...(resolved.arraySize !== undefined ? { arraySize: resolved.arraySize } : {}),
+        ...(resolved.dimensions ? { dimensions: resolved.dimensions } : {}),
+        ...(resolved.pointerDimensions ? { pointerDimensions: resolved.pointerDimensions } : {}),
+      });
+    } catch (err) {
+      throw new InterpreterError(err instanceof Error ? err.message : String(err), decl);
+    }
+  }
+}
+
 /** Collects every top-level function_definition into a name→node map,
- * top-level struct definitions, and top-level variable declarations. */
+ * top-level struct definitions, typedefs, and top-level variable declarations. */
 function collectFunctions(rootNode: SyntaxNode): {
   functions: Map<string, SyntaxNode>;
   structDefs: Map<string, StructDefinition>;
+  typedefs: Map<string, TypedefDefinition>;
   globalDeclarations: SyntaxNode[];
 } {
   const functions = new Map<string, SyntaxNode>();
   const structDefs = new Map<string, StructDefinition>();
+  const typedefs = new Map<string, TypedefDefinition>();
   const globalDeclarations: SyntaxNode[] = [];
+  const lookupTypedef = (name: string) => typedefs.get(name);
+  const defineTypedef = (name: string, def: TypedefDefinition) => {
+    const existing = typedefs.get(name);
+    if (existing && JSON.stringify(existing) !== JSON.stringify(def)) {
+      throw new CRuntimeError(`Conflicting typedef declaration for "${name}"`);
+    }
+    typedefs.set(name, def);
+  };
 
   for (const child of namedChildren(rootNode)) {
     if (child.type === "function_definition") {
@@ -331,16 +648,12 @@ function collectFunctions(rootNode: SyntaxNode): {
       if (name) functions.set(name, child);
     }
     if (child.type === "type_definition") {
-      const structSpec = findStructSpecifier(child);
-      if (structSpec) {
-        const def = parseStructDefinition(structSpec, structDefs);
-        if (def) structDefs.set(def.name, def);
-      }
+      processTypeDefinition(child, structDefs, (n, d) => structDefs.set(n, d), defineTypedef, lookupTypedef);
     }
     if (child.type === "declaration") {
       const structSpec = findStructSpecifier(child);
       if (structSpec) {
-        const def = parseStructDefinition(structSpec, structDefs);
+        const def = parseStructDefinition(structSpec, structDefs, lookupTypedef);
         if (def) structDefs.set(def.name, def);
       }
       const hasVariableDeclarator = namedChildren(child).some((c) =>
@@ -353,19 +666,19 @@ function collectFunctions(rootNode: SyntaxNode): {
         globalDeclarations.push(child);
       }
     }
-    if (child.type === "struct_specifier") {
-      const def = parseStructDefinition(child, structDefs);
+    if (child.type === "struct_specifier" || child.type === "union_specifier") {
+      const def = parseStructDefinition(child, structDefs, lookupTypedef);
       if (def) structDefs.set(def.name, def);
     }
   }
-  return { functions, structDefs, globalDeclarations };
+  return { functions, structDefs, typedefs, globalDeclarations };
 }
 
-/** Phase 6.2: finds a struct_specifier with a field_declaration_list
+/** Phase 6.2 & P2.4: finds a struct_specifier or union_specifier with a field_declaration_list
  * inside a declaration or type_definition node. */
 function findStructSpecifier(node: SyntaxNode): SyntaxNode | null {
   for (const child of namedChildren(node)) {
-    if (child.type === "struct_specifier" && child.childForFieldName("body")) {
+    if ((child.type === "struct_specifier" || child.type === "union_specifier") && child.childForFieldName("body")) {
       return child;
     }
   }
@@ -380,116 +693,113 @@ function findStructSpecifier(node: SyntaxNode): SyntaxNode | null {
 function parseStructDefinition(
   structSpec: SyntaxNode,
   knownStructs: Map<string, StructDefinition>,
+  lookupTypedef: (name: string) => TypedefDefinition | undefined = () => undefined,
+  fallbackName?: string,
 ): StructDefinition | null {
   const nameNode = structSpec.childForFieldName("name");
-  if (!nameNode) return null;
-  const structName = nameNode.text;
+  const structName = nameNode?.text ?? fallbackName;
+  if (!structName) return null;
 
   const bodyNode = structSpec.childForFieldName("body");
   if (!bodyNode) return null; // forward declaration only, no body
 
+  const isUnion = structSpec.type === "union_specifier";
   // Pre-register a placeholder so self-referential fields resolve
-  const placeholder: StructDefinition = { name: structName, fields: [], slotCount: 0, byteSize: 0 };
+  const placeholder: StructDefinition = { name: structName, fields: [], slotCount: 0, byteSize: 0, ...(isUnion ? { isUnion: true } : {}) };
   knownStructs.set(structName, placeholder);
 
   const fields: StructFieldDefinition[] = [];
   let slotOffset = 0;
   let totalByteSize = 0;
+  let maxUnionSlots = 1;
+  let maxUnionBytes = 1;
 
   for (const fieldDecl of namedChildren(bodyNode)) {
     if (fieldDecl.type !== "field_declaration") continue;
     const fieldTypeNode = fieldDecl.childForFieldName("type");
     if (!fieldTypeNode) continue;
 
-    // Check for pointer declarator — e.g. `struct Node *next` or `int *ptr`
     const fieldDeclaratorNode = fieldDecl.childForFieldName("declarator");
     if (!fieldDeclaratorNode) continue;
 
     let fieldName: string;
-    let fieldType: CType | CPointerType | CStructPointee;
+    let fieldType: StructFieldDefinition["type"];
     let fieldByteSize: number;
     let arraySize: number | undefined;
     let dimensions: number[] | undefined;
     let fieldSlotCount = 1;
 
-    if (fieldTypeNode.type === "struct_specifier") {
-      const refName = fieldTypeNode.childForFieldName("name")?.text;
-      if (refName) {
-        const refStruct: CStructPointee = { kind: "struct", name: refName };
-        const resolved = resolveDeclarator(fieldDeclaratorNode, refStruct);
-        if (resolved) {
-          fieldName = resolved.name;
-          fieldType = resolved.type;
-          arraySize = resolved.arraySize;
-          dimensions = resolved.dimensions;
-          if (typeof resolved.type !== "string" && resolved.type.kind === "pointer") {
-            fieldByteSize = 4 * (resolved.arraySize ?? 1);
-            fieldSlotCount = resolved.arraySize ?? 1;
-          } else {
-            const refDef = knownStructs.get(refName);
-            const singleByteSize = refDef?.byteSize ?? 4;
-            const singleSlotCount = refDef?.slotCount ?? 1;
-            fieldByteSize = singleByteSize * (resolved.arraySize ?? 1);
-            fieldSlotCount = singleSlotCount * (resolved.arraySize ?? 1);
-          }
-        } else {
-          fieldName = fieldDeclaratorNode.text;
-          fieldType = refStruct;
-          const refDef = knownStructs.get(refName);
-          fieldByteSize = refDef?.byteSize ?? 4;
-          fieldSlotCount = refDef?.slotCount ?? 1;
-        }
+    if ((fieldTypeNode.type === "struct_specifier" || fieldTypeNode.type === "union_specifier") && !fieldTypeNode.childForFieldName("name")) {
+      continue; // unnamed aggregate type in field — skip
+    }
+
+    const typeSpec = resolveBaseTypeNode(fieldTypeNode, lookupTypedef);
+    const resolvedRaw = resolveDeclarator(fieldDeclaratorNode, typeSpec.baseType, false, lookupTypedef);
+    if (resolvedRaw) {
+      const resolved = mergeResolvedWithTypedef(resolvedRaw, typeSpec);
+      if (resolved.type === "void") continue;
+      fieldName = resolved.name;
+      fieldType = resolved.type;
+      arraySize = resolved.arraySize;
+      dimensions = resolved.dimensions;
+      if (typeof resolved.type !== "string" && (resolved.type.kind === "pointer" || resolved.type.kind === "function-pointer")) {
+        fieldByteSize = 4 * (resolved.arraySize ?? 1);
+        fieldSlotCount = resolved.arraySize ?? 1;
+      } else if (typeof resolved.type !== "string" && resolved.type.kind === "struct") {
+        const refDef = knownStructs.get(resolved.type.name);
+        const singleByteSize = refDef?.byteSize ?? 4;
+        const singleSlotCount = refDef?.slotCount ?? 1;
+        fieldByteSize = singleByteSize * (resolved.arraySize ?? 1);
+        fieldSlotCount = singleSlotCount * (resolved.arraySize ?? 1);
       } else {
-        continue; // unnamed struct type in field — skip
+        const elemPrim = resolved.type as CType;
+        fieldSlotCount = resolved.arraySize ?? 1;
+        fieldByteSize = sizeOfType(elemPrim) * (resolved.arraySize ?? 1);
       }
     } else {
-      const baseType = mapPrimitiveType(fieldTypeNode.text);
-      const resolved = resolveDeclarator(fieldDeclaratorNode, baseType);
-      if (resolved) {
-        fieldName = resolved.name;
-        fieldType = resolved.type;
-        arraySize = resolved.arraySize;
-        dimensions = resolved.dimensions;
-        if (resolved.arraySize !== undefined) {
-          fieldSlotCount = resolved.arraySize;
-          fieldByteSize = sizeOfType(baseType) * resolved.arraySize;
-        } else if (typeof resolved.type !== "string" && resolved.type.kind === "pointer") {
-          fieldByteSize = 4;
-        } else {
-          fieldByteSize = sizeOfType(baseType);
-        }
+      const basePrim = typeof typeSpec.baseType === "string" && typeSpec.baseType !== "void" ? typeSpec.baseType : "int";
+      const isPointerField = fieldDeclaratorNode.type === "pointer_declarator";
+      if (isPointerField) {
+        const innerDecl = fieldDeclaratorNode.childForFieldName("declarator");
+        fieldName = innerDecl?.text ?? fieldDeclaratorNode.text.replace(/^\*+/, "");
+        if (typeof typeSpec.baseType !== "string" && typeSpec.baseType.kind === "function-pointer") continue;
+        fieldType = { kind: "pointer", pointee: typeSpec.baseType };
+        fieldByteSize = 4;
       } else {
-        const isPointerField = fieldDeclaratorNode.type === "pointer_declarator";
-        if (isPointerField) {
-          const innerDecl = fieldDeclaratorNode.childForFieldName("declarator");
-          fieldName = innerDecl?.text ?? fieldDeclaratorNode.text.replace(/^\*+/, "");
-          fieldType = { kind: "pointer", pointee: baseType };
-          fieldByteSize = 4;
-        } else {
-          fieldName = fieldDeclaratorNode.text;
-          fieldType = baseType;
-          fieldByteSize = sizeOfType(baseType);
-        }
+        if (typeSpec.baseType === "void") continue;
+        fieldName = fieldDeclaratorNode.text;
+        fieldType = typeSpec.baseType;
+        fieldByteSize = sizeOfType(basePrim);
       }
     }
 
     fields.push({
       name: fieldName,
       type: fieldType,
-      slotOffset,
+      slotOffset: isUnion ? 0 : slotOffset,
       byteSize: fieldByteSize,
       arraySize,
       dimensions,
     });
-    slotOffset += fieldSlotCount;
-    totalByteSize += fieldByteSize;
+    if (isUnion) {
+      if (fieldSlotCount > maxUnionSlots) maxUnionSlots = fieldSlotCount;
+      if (fieldByteSize > maxUnionBytes) maxUnionBytes = fieldByteSize;
+    } else {
+      slotOffset += fieldSlotCount;
+      totalByteSize += fieldByteSize;
+    }
+  }
+
+  if (isUnion && fields.length === 0) {
+    throw new InterpreterError(`Union "${structName}" must declare at least one member`, structSpec);
   }
 
   const def: StructDefinition = {
     name: structName,
     fields,
-    slotCount: slotOffset,
-    byteSize: totalByteSize,
+    slotCount: isUnion ? maxUnionSlots : slotOffset,
+    byteSize: isUnion ? maxUnionBytes : totalByteSize,
+    ...(isUnion ? { isUnion: true } : {}),
   };
   // Update the placeholder in-place
   Object.assign(placeholder, def);
@@ -556,6 +866,7 @@ function makeStep(
     globalAddresses,
     structDefs,
     globalStructVarNames,
+    activeUnionMembers: scope.memory.getActiveUnionMembers(),
     ...extra,
   };
 }
@@ -614,6 +925,8 @@ function* callPrintf(
         printfArgs.push({ kind: "pointer", value });
       } else if (isArray(value)) {
         throw new InterpreterError("printf() doesn't support array arguments directly — use a loop to print elements", argNode);
+      } else if (isFunctionPointer(value)) {
+        throw new InterpreterError("printf() doesn't support function pointer arguments directly", argNode);
       } else {
         printfArgs.push({ kind: "value", value });
       }
@@ -650,8 +963,7 @@ function* callPutchar(
 ): Step<CValue> {
   if (argNodes.length !== 1) throw new InterpreterError("putchar() takes exactly one argument", node);
   const value = yield* evaluate(argNodes[0], scope, functions, callStack);
-  if (isPointer(value)) throw new InterpreterError("putchar() expects a character, not a pointer", argNodes[0]);
-  if (isArray(value)) throw new InterpreterError("putchar() expects a character, not an array", argNodes[0]);
+  if (!isScalar(value)) throw new InterpreterError("putchar() expects a character, not a pointer or array", argNodes[0]);
   yield* emitOutput(node, callStack, scope, String.fromCharCode(value.value));
   return scalar("int", value.value);
 }
@@ -736,48 +1048,109 @@ function sizeofElementType(sizeofNode: SyntaxNode): CType {
   return mapPrimitiveType(typeName);
 }
 
-function sizeOfElementType(t: CType | CPointerType | CStructPointee, scope: Scope): number {
+function sizeOfElementType(t: CType | CPointerType | CStructPointee | CFunctionPointerType | "void", scope: Scope): number {
+  if (t === "void") return 1;
   if (typeof t === "string") return sizeOfType(t);
-  if (t.kind === "pointer") return 4;
+  if (t.kind === "pointer" || t.kind === "function-pointer") return 4;
   return scope.lookupStruct(t.name)?.byteSize ?? sizeOfType("int");
 }
 
 /** Phase 6.2: checks if a sizeof or type_descriptor node refers to a non-pointer struct type. */
-function sizeofStructName(node: SyntaxNode): string | null {
+function sizeofStructName(
+  node: SyntaxNode,
+  lookupTypedef: (name: string) => TypedefDefinition | undefined = () => undefined,
+): string | null {
   const typeDescriptor = node.type === "type_descriptor" ? node : node.childForFieldName("type");
-  if (!typeDescriptor) return null;
+  if (!typeDescriptor) {
+    // In tree-sitter-c, `sizeof(Student)` parses `Student` as value: parenthesized_expression(identifier).
+    const valueNode = node.childForFieldName("value");
+    if (valueNode) {
+      const inner = unwrapParens(valueNode);
+      if (inner.type === "identifier") {
+        const td = lookupTypedef(inner.text);
+        if (td && !td.arraySize && typeof td.type !== "string" && td.type.kind === "struct") {
+          return td.type.name;
+        }
+      }
+    }
+    return null;
+  }
   // `sizeof(struct Student *)` has an abstract_pointer_declarator — it's a pointer, not a struct.
   const declarator = typeDescriptor.childForFieldName("declarator");
   if (declarator?.type === "abstract_pointer_declarator") return null;
   const typeChild = typeDescriptor.childForFieldName("type");
-  if (typeChild?.type === "struct_specifier") {
+  if (typeChild?.type === "struct_specifier" || typeChild?.type === "union_specifier") {
     return typeChild.childForFieldName("name")?.text ?? null;
+  }
+  if (typeChild?.type === "type_identifier") {
+    const td = lookupTypedef(typeChild.text);
+    if (td && !td.arraySize && typeof td.type !== "string" && td.type.kind === "struct") {
+      return td.type.name;
+    }
   }
   for (const child of namedChildren(typeDescriptor)) {
     if (child.type === "abstract_pointer_declarator") return null;
-    if (child.type === "struct_specifier") {
+    if (child.type === "struct_specifier" || child.type === "union_specifier") {
       return child.childForFieldName("name")?.text ?? null;
+    }
+    if (child.type === "type_identifier") {
+      const td = lookupTypedef(child.text);
+      if (td && !td.arraySize && typeof td.type !== "string" && td.type.kind === "struct") {
+        return td.type.name;
+      }
     }
   }
   return null;
 }
 
 /** P1.5: checks if a sizeof or type_descriptor node refers to a pointer type (e.g. `sizeof(struct Student *)` or `sizeof(int *)`). */
-function sizeofPointerPointee(node: SyntaxNode): CType | CPointerType | CStructPointee | null {
+function sizeofPointerPointee(
+  node: SyntaxNode,
+  lookupTypedef: (name: string) => TypedefDefinition | undefined = () => undefined,
+): CType | CPointerType | CStructPointee | CFunctionPointerType | "void" | null {
   const typeDescriptor = node.type === "type_descriptor" ? node : node.childForFieldName("type");
-  if (!typeDescriptor) return null;
+  if (!typeDescriptor) {
+    // In tree-sitter-c, `sizeof(StudentPtr)` parses `StudentPtr` as value: parenthesized_expression(identifier).
+    const valueNode = node.childForFieldName("value");
+    if (valueNode) {
+      const inner = unwrapParens(valueNode);
+      if (inner.type === "identifier") {
+        const td = lookupTypedef(inner.text);
+        if (td && !td.arraySize && typeof td.type !== "string" && td.type.kind === "pointer") {
+          return td.type.pointee;
+        }
+      }
+    }
+    return null;
+  }
   let declarator = typeDescriptor.childForFieldName("declarator");
   if (!declarator) {
     declarator = namedChildren(typeDescriptor).find((c) => c.type === "abstract_pointer_declarator") ?? null;
   }
-  if (!declarator || declarator.type !== "abstract_pointer_declarator") return null;
-
   const typeChild = typeDescriptor.childForFieldName("type") ?? namedChildren(typeDescriptor)[0];
-  let base: CType | CPointerType | CStructPointee;
-  if (typeChild?.type === "struct_specifier") {
+
+  // Typedef pointer alias without extra `*`, e.g., `sizeof(StudentPtr)` or `sizeof(IntPtr)`
+  if (!declarator || declarator.type !== "abstract_pointer_declarator") {
+    if (typeChild?.type === "type_identifier") {
+      const td = lookupTypedef(typeChild.text);
+      if (td && !td.arraySize && typeof td.type !== "string" && td.type.kind === "pointer") {
+        return td.type.pointee;
+      }
+    }
+    return null;
+  }
+
+  let base: CType | CPointerType | CStructPointee | "void";
+  if (typeChild?.type === "primitive_type" && typeChild.text === "void") {
+    base = "void";
+  } else if (typeChild?.type === "struct_specifier" || typeChild?.type === "union_specifier") {
     const name = typeChild.childForFieldName("name")?.text;
     if (!name) return null;
     base = { kind: "struct", name };
+  } else if (typeChild?.type === "type_identifier") {
+    const td = lookupTypedef(typeChild.text);
+    if (!td || (typeof td.type !== "string" && td.type.kind === "function-pointer")) return null;
+    base = td.type;
   } else {
     base = mapPrimitiveType(typeChild?.text);
   }
@@ -789,7 +1162,7 @@ function sizeofPointerPointee(node: SyntaxNode): CType | CPointerType | CStructP
     depth++;
     current = current.childForFieldName("declarator") ?? namedChildren(current).find((c) => c.type === "abstract_pointer_declarator") ?? null;
   }
-  let result: CType | CPointerType | CStructPointee = base;
+  let result: CType | CPointerType | CStructPointee | CFunctionPointerType | "void" = base;
   for (let i = 1; i < depth; i++) {
     result = { kind: "pointer", pointee: result };
   }
@@ -801,8 +1174,9 @@ function inferStructAllocation(
   totalBytes: number,
   scope: Scope,
 ): { structName: string; count: number; def: StructDefinition } | null {
+  const lookup = (n: string) => scope.lookupTypedef(n);
   if (sizeNode.type === "sizeof_expression") {
-    const structName = sizeofStructName(sizeNode);
+    const structName = sizeofStructName(sizeNode, lookup);
     if (!structName) return null;
     const def = scope.lookupStruct(structName);
     return def ? { structName, count: 1, def } : null;
@@ -813,7 +1187,7 @@ function inferStructAllocation(
     const sizeofSide =
       left.type === "sizeof_expression" ? left : right.type === "sizeof_expression" ? right : null;
     if (sizeofSide) {
-      const structName = sizeofStructName(sizeofSide);
+      const structName = sizeofStructName(sizeofSide, lookup);
       if (!structName) return null;
       const def = scope.lookupStruct(structName);
       if (!def) return null;
@@ -827,9 +1201,10 @@ function inferStructAllocation(
 function inferPointerArrayAllocation(
   sizeNode: SyntaxNode,
   totalBytes: number,
-): { pointee: CType | CPointerType | CStructPointee; count: number } | null {
+  lookupTypedef: (name: string) => TypedefDefinition | undefined = () => undefined,
+): { pointee: CType | CPointerType | CStructPointee | CFunctionPointerType | "void"; count: number } | null {
   if (sizeNode.type === "sizeof_expression") {
-    const pointee = sizeofPointerPointee(sizeNode);
+    const pointee = sizeofPointerPointee(sizeNode, lookupTypedef);
     return pointee ? { pointee, count: 1 } : null;
   }
   if (sizeNode.type === "binary_expression" && sizeNode.childForFieldName("operator")?.text === "*") {
@@ -838,7 +1213,7 @@ function inferPointerArrayAllocation(
     const sizeofSide =
       left.type === "sizeof_expression" ? left : right.type === "sizeof_expression" ? right : null;
     if (sizeofSide) {
-      const pointee = sizeofPointerPointee(sizeofSide);
+      const pointee = sizeofPointerPointee(sizeofSide, lookupTypedef);
       if (!pointee) return null;
       const count = Math.max(1, Math.round(totalBytes / sizeOfType("int")));
       return { pointee, count };
@@ -877,16 +1252,28 @@ function initializeHeapStructSlots(
 function* evaluateSizeof(node: SyntaxNode, scope: Scope, functions: Map<string, SyntaxNode>, callStack: RuntimeFrame[]): Step<CValue> {
   const typeDescriptor = node.childForFieldName("type");
   if (typeDescriptor) {
-    // P1.5: sizeof(struct Node *) or sizeof(int *) -> pointer size
-    if (sizeofPointerPointee(node)) {
+    const lookup = (n: string) => scope.lookupTypedef(n);
+    // P1.5: sizeof(struct Node *) or sizeof(int *) or sizeof(IntPtr) -> pointer size
+    if (sizeofPointerPointee(node, lookup)) {
       return scalar("int", sizeOfType("int"));
     }
-    // Phase 6.2: sizeof(struct Node)
-    const structName = sizeofStructName(node);
+    // Phase 6.2: sizeof(struct Node) or sizeof(Student)
+    const structName = sizeofStructName(node, lookup);
     if (structName) {
       const def = scope.lookupStruct(structName);
       if (def) return scalar("int", def.byteSize);
       throw new InterpreterError(`sizeof: unknown struct "${structName}"`, node);
+    }
+    // P2.1: typedef primitive or array alias (e.g. sizeof(Decimal), sizeof(IntegerArray))
+    const typeChild = typeDescriptor.childForFieldName("type");
+    if (typeChild?.type === "type_identifier") {
+      const td = scope.lookupTypedef(typeChild.text);
+      if (td) {
+        if (td.arraySize !== undefined) {
+          return scalar("int", sizeOfElementType(td.type, scope) * td.arraySize);
+        }
+        return scalar("int", sizeOfElementType(td.type, scope));
+      }
     }
     return scalar("int", sizeOfType(sizeofElementType(node)));
   }
@@ -898,6 +1285,15 @@ function* evaluateSizeof(node: SyntaxNode, scope: Scope, functions: Map<string, 
     if (rawVal && rawVal.kind === "array") {
       return scalar("int", sizeOfElementType(rawVal.elementType, scope) * rawVal.length);
     }
+    if (!rawVal) {
+      const td = scope.lookupTypedef(inner.text);
+      if (td) {
+        if (td.arraySize !== undefined) {
+          return scalar("int", sizeOfElementType(td.type, scope) * td.arraySize);
+        }
+        return scalar("int", sizeOfElementType(td.type, scope));
+      }
+    }
   }
   const evaluated = yield* evaluate(inner, scope, functions, callStack);
   if (evaluated.kind === "pointer") {
@@ -908,14 +1304,14 @@ function* evaluateSizeof(node: SyntaxNode, scope: Scope, functions: Map<string, 
     return scalar("int", sizeOfType("int")); // pointer size, simulated
   }
   if (evaluated.kind === "array") return scalar("int", sizeOfElementType(evaluated.elementType, scope) * evaluated.length);
+  if (evaluated.kind === "function-pointer") return scalar("int", 4);
   return scalar("int", sizeOfType(evaluated.type));
 }
 
 function* callMalloc(node: SyntaxNode, argNodes: SyntaxNode[], scope: Scope, functions: Map<string, SyntaxNode>, callStack: RuntimeFrame[]): Step<CValue> {
   if (argNodes.length !== 1) throw new InterpreterError("malloc() takes exactly one argument (a size in bytes)", node);
   const sizeValue = yield* evaluate(argNodes[0], scope, functions, callStack);
-  if (isPointer(sizeValue)) throw new InterpreterError("malloc()'s argument must be a number of bytes", argNodes[0]);
-  if (isArray(sizeValue)) throw new InterpreterError("malloc()'s argument must be a number of bytes, not an array", argNodes[0]);
+  if (!isScalar(sizeValue)) throw new InterpreterError("malloc()'s argument must be a number of bytes", argNodes[0]);
   if (sizeValue.value <= 0) {
     throw new InterpreterError(`malloc() requires a positive size (got ${sizeValue.value})`, argNodes[0]);
   }
@@ -934,7 +1330,7 @@ function* callMalloc(node: SyntaxNode, argNodes: SyntaxNode[], scope: Scope, fun
   }
 
   // P1.5: check if malloc argument is n * sizeof(T *) (dynamic pointer array)
-  const ptrAlloc = inferPointerArrayAllocation(argNodes[0], sizeValue.value);
+  const ptrAlloc = inferPointerArrayAllocation(argNodes[0], sizeValue.value, (n) => scope.lookupTypedef(n));
   if (ptrAlloc) {
     const { pointee, count } = ptrAlloc;
     const address = scope.memory.allocateHeap(count, sizeOfType("int"), "malloc", defaultPointerValue(pointee));
@@ -960,16 +1356,15 @@ function* callCalloc(node: SyntaxNode, argNodes: SyntaxNode[], scope: Scope, fun
   if (argNodes.length !== 2) throw new InterpreterError("calloc() takes exactly two arguments (count, element size)", node);
   const countValue = yield* evaluate(argNodes[0], scope, functions, callStack);
   const sizeArgValue = yield* evaluate(argNodes[1], scope, functions, callStack);
-  if (isPointer(countValue)) throw new InterpreterError("calloc()'s first argument must be a count", argNodes[0]);
-  if (isArray(countValue)) throw new InterpreterError("calloc()'s first argument must be a count, not an array", argNodes[0]);
-  if (isPointer(sizeArgValue)) throw new InterpreterError("calloc()'s second argument must be a size", argNodes[1]);
-  if (isArray(sizeArgValue)) throw new InterpreterError("calloc()'s second argument must be a size, not an array", argNodes[1]);
+  if (!isScalar(countValue)) throw new InterpreterError("calloc()'s first argument must be a count", argNodes[0]);
+  if (!isScalar(sizeArgValue)) throw new InterpreterError("calloc()'s second argument must be a size", argNodes[1]);
   if (countValue.value <= 0) {
     throw new InterpreterError(`calloc() requires a positive element count (got ${countValue.value})`, argNodes[0]);
   }
   const sizeArgNode = argNodes[1];
+  const lookup = (n: string) => scope.lookupTypedef(n);
   // P1.4: calloc(n, sizeof(struct Type))
-  const structName = sizeArgNode.type === "sizeof_expression" ? sizeofStructName(sizeArgNode) : null;
+  const structName = sizeArgNode.type === "sizeof_expression" ? sizeofStructName(sizeArgNode, lookup) : null;
   if (structName) {
     const def = scope.lookupStruct(structName);
     if (def) {
@@ -982,7 +1377,7 @@ function* callCalloc(node: SyntaxNode, argNodes: SyntaxNode[], scope: Scope, fun
     }
   }
   // P1.5: calloc(n, sizeof(T *))
-  const ptrPointee = sizeArgNode.type === "sizeof_expression" ? sizeofPointerPointee(sizeArgNode) : null;
+  const ptrPointee = sizeArgNode.type === "sizeof_expression" ? sizeofPointerPointee(sizeArgNode, lookup) : null;
   if (ptrPointee) {
     const count = countValue.value;
     const address = scope.memory.allocateHeap(count, sizeOfType("int"), "calloc", defaultPointerValue(ptrPointee));
@@ -1013,11 +1408,10 @@ function* callRealloc(node: SyntaxNode, argNodes: SyntaxNode[], scope: Scope, fu
   const pointerArg = yield* evaluate(argNodes[0], scope, functions, callStack);
   const sizeValue = yield* evaluate(argNodes[1], scope, functions, callStack);
   if (!isPointer(pointerArg)) throw new InterpreterError("realloc()'s first argument must be a pointer", argNodes[0]);
-  if (isPointer(sizeValue)) throw new InterpreterError("realloc()'s second argument must be a number of bytes", argNodes[1]);
-  if (isArray(sizeValue)) throw new InterpreterError("realloc()'s second argument must be a number of bytes, not an array", argNodes[1]);
+  if (!isScalar(sizeValue)) throw new InterpreterError("realloc()'s second argument must be a number of bytes", argNodes[1]);
 
   const structAlloc = inferStructAllocation(argNodes[1], sizeValue.value, scope);
-  const ptrAlloc = structAlloc ? null : inferPointerArrayAllocation(argNodes[1], sizeValue.value);
+  const ptrAlloc = structAlloc ? null : inferPointerArrayAllocation(argNodes[1], sizeValue.value, (n) => scope.lookupTypedef(n));
   const fallbackShape = inferAllocationShape(argNodes[1], sizeValue.value);
   const slotCount = structAlloc
     ? structAlloc.count * structAlloc.def.slotCount
@@ -1027,7 +1421,7 @@ function* callRealloc(node: SyntaxNode, argNodes: SyntaxNode[], scope: Scope, fu
   const elementSize = structAlloc
     ? Math.max(1, Math.round(structAlloc.def.byteSize / structAlloc.def.slotCount))
     : sizeOfType(ptrAlloc ? "int" : fallbackShape.elementType);
-  const resultPointee: CType | CPointerType | CStructPointee = structAlloc
+  const resultPointee: CType | CPointerType | CStructPointee | CFunctionPointerType | "void" = structAlloc
     ? { kind: "struct", name: structAlloc.structName }
     : ptrAlloc
       ? { kind: "pointer", pointee: ptrAlloc.pointee }
@@ -1082,6 +1476,128 @@ function* callRealloc(node: SyntaxNode, argNodes: SyntaxNode[], scope: Scope, fu
   return pointerValue(resultPointee, newAddress);
 }
 
+function resolveCopyRegion(
+  pointer: CPointerValue,
+  scope: Scope,
+  node: SyntaxNode,
+): { totalSlots: number; elemByteSize: number } {
+  const addr = pointer.target!;
+  const pointeeSize = (() => {
+    const p = pointer.pointerType.pointee;
+    if (p === "void") return 4;
+    if (typeof p === "string") return sizeOfType(p);
+    if (p.kind === "pointer" || p.kind === "function-pointer") return 4;
+    const def = scope.lookupStruct(p.name);
+    return def && def.slotCount > 0 ? Math.max(1, Math.round(def.byteSize / def.slotCount)) : 4;
+  })();
+
+  if (addr.space === "heap") {
+    const alloc = scope.memory.getAllocation(addr);
+    if (!alloc || !alloc.active) {
+      throw new InterpreterError(`Use after free: ${formatAddress(addr)} was already freed`, node);
+    }
+    const elemByteSize = alloc.slotCount > 0 ? Math.max(1, Math.round(alloc.byteSize / alloc.slotCount)) : pointeeSize;
+    return { totalSlots: alloc.slotCount, elemByteSize };
+  }
+
+  const stackArr = scope.memory.getStackArray(addr);
+  if (stackArr) {
+    return { totalSlots: stackArr.slotCount, elemByteSize: pointeeSize };
+  }
+  return { totalSlots: 1, elemByteSize: pointeeSize };
+}
+
+function* callMemoryCopy(
+  fnName: "memcpy" | "memmove",
+  allowOverlap: boolean,
+  node: SyntaxNode,
+  argNodes: SyntaxNode[],
+  scope: Scope,
+  functions: Map<string, SyntaxNode>,
+  callStack: RuntimeFrame[],
+): Step<CValue> {
+  if (argNodes.length !== 3) {
+    throw new InterpreterError(`${fnName}() takes exactly three arguments (dest, src, size)`, node);
+  }
+  const destVal = yield* evaluate(argNodes[0], scope, functions, callStack);
+  const srcVal = yield* evaluate(argNodes[1], scope, functions, callStack);
+  const sizeVal = yield* evaluate(argNodes[2], scope, functions, callStack);
+
+  if (!isPointer(destVal)) throw new InterpreterError(`${fnName}() destination must be a pointer`, argNodes[0]);
+  if (!isPointer(srcVal)) throw new InterpreterError(`${fnName}() source must be a pointer`, argNodes[1]);
+  if (!isScalar(sizeVal) || !Number.isInteger(sizeVal.value) || sizeVal.value < 0) {
+    throw new InterpreterError(`${fnName}() size must be a non-negative integer`, argNodes[2]);
+  }
+  if (destVal.pointerType.pointeeConst) {
+    throw new InterpreterError(`${fnName}() cannot write into a const-qualified destination`, argNodes[0]);
+  }
+  if (sizeVal.value === 0) {
+    return destVal;
+  }
+  if (destVal.target === null) throw new InterpreterError(`${fnName}(): NULL destination pointer`, argNodes[0]);
+  if (srcVal.target === null) throw new InterpreterError(`${fnName}(): NULL source pointer`, argNodes[1]);
+
+  const srcRegion = resolveCopyRegion(srcVal, scope, argNodes[1]);
+  const destRegion = resolveCopyRegion(destVal, scope, argNodes[0]);
+
+  const unitBytes = srcVal.pointerType.pointee === "void" ? destRegion.elemByteSize : srcRegion.elemByteSize;
+  const slotsToCopy = Math.max(1, Math.ceil(sizeVal.value / Math.max(1, unitBytes)));
+
+  if (srcVal.target.slot < 0 || srcVal.target.slot + slotsToCopy > srcRegion.totalSlots) {
+    throw new InterpreterError(
+      `${fnName}(): copy of ${sizeVal.value} byte(s) (${slotsToCopy} slot(s)) exceeds source allocation bounds`,
+      node,
+    );
+  }
+  if (destVal.target.slot < 0 || destVal.target.slot + slotsToCopy > destRegion.totalSlots) {
+    throw new InterpreterError(
+      `${fnName}(): copy of ${sizeVal.value} byte(s) (${slotsToCopy} slot(s)) exceeds destination allocation bounds`,
+      node,
+    );
+  }
+
+  const sameRegion =
+    srcVal.target.space === destVal.target.space && srcVal.target.id === destVal.target.id;
+  const overlaps =
+    sameRegion &&
+    !(
+      destVal.target.slot + slotsToCopy <= srcVal.target.slot ||
+      srcVal.target.slot + slotsToCopy <= destVal.target.slot
+    );
+  if (!allowOverlap && overlaps) {
+    throw new InterpreterError(
+      "memcpy(): source and destination memory regions overlap (use memmove() for overlapping regions)",
+      node,
+    );
+  }
+
+  const buffered: Array<{ value: CValue; initialized: boolean }> = [];
+  for (let i = 0; i < slotsToCopy; i++) {
+    const srcSlot: Address = { ...srcVal.target, slot: srcVal.target.slot + i };
+    buffered.push({
+      value: scope.memory.read(srcSlot),
+      initialized: scope.memory.isInitialized(srcSlot),
+    });
+  }
+  for (let i = 0; i < slotsToCopy; i++) {
+    const destSlot: Address = { ...destVal.target, slot: destVal.target.slot + i };
+    if (buffered[i].initialized) {
+      scope.memory.write(destSlot, buffered[i].value);
+    } else {
+      scope.memory.writeDefault(destSlot, buffered[i].value);
+    }
+  }
+
+  yield makeStep(
+    node,
+    "statement",
+    callStack,
+    scope,
+    `${fnName}: copied ${sizeVal.value}B (${slotsToCopy} slot(s)) from ${formatAddress(srcVal.target)} to ${formatAddress(destVal.target)}`,
+  );
+  return destVal;
+}
+
 function* callFree(node: SyntaxNode, argNodes: SyntaxNode[], scope: Scope, functions: Map<string, SyntaxNode>, callStack: RuntimeFrame[]): Step<CValue> {
   if (argNodes.length !== 1) throw new InterpreterError("free() takes exactly one argument", node);
   const value = yield* evaluate(argNodes[0], scope, functions, callStack);
@@ -1131,6 +1647,9 @@ function dereference(pointer: CPointerValue, scope: Scope, node: SyntaxNode): CV
   if (pointer.target === null) {
     throw new InterpreterError("Null pointer dereference", node);
   }
+  if (pointer.pointerType.pointee === "void") {
+    throw new InterpreterError("Cannot dereference a void* pointer without casting to an object pointer type", node);
+  }
   assertDereferenceInBounds(pointer.target, scope, node);
   // Phase 6.2: if the pointer points to a multidimensional array (e.g. *matrix where matrix is 2D),
   // dereferencing it produces a pointer to the subarray with reduced dimensions (a row slice).
@@ -1171,6 +1690,9 @@ function pointerStride(pointer: CPointerValue, scope: Scope): number {
 function pointerArithmetic(pointer: CPointerValue, offset: number, scope: Scope, node: SyntaxNode): CPointerValue {
   if (pointer.target === null) {
     throw new InterpreterError("Pointer arithmetic on a NULL pointer", node);
+  }
+  if (pointer.pointerType.pointee === "void") {
+    throw new InterpreterError("Pointer arithmetic on void* is not supported in strict C mode", node);
   }
   if (!Number.isInteger(offset)) {
     throw new InterpreterError("Pointer arithmetic requires an integer offset", node);
@@ -1219,7 +1741,7 @@ function pointerArithmetic(pointer: CPointerValue, offset: number, scope: Scope,
 // ---------------------------------------------------------------------
 
 export function* interpretProgram(rootNode: SyntaxNode): Step<CValue | undefined> {
-  const { functions, structDefs, globalDeclarations } = collectFunctions(rootNode);
+  const { functions, structDefs, typedefs, globalDeclarations } = collectFunctions(rootNode);
   globalStructDefs = structDefs;
   const mainFn = functions.get("main");
   if (!mainFn) {
@@ -1231,6 +1753,9 @@ export function* interpretProgram(rootNode: SyntaxNode): Step<CValue | undefined
 
   for (const [structName, def] of structDefs) {
     globalScope.defineStruct(structName, def);
+  }
+  for (const [aliasName, td] of typedefs) {
+    globalScope.defineTypedef(aliasName, td);
   }
 
   // Execute top-level global variable declarations in globalScope
@@ -1270,9 +1795,13 @@ function* callFunction(
   const unwrapped = unwrapFunctionDeclarator(declarator);
   const name = unwrapped.name ?? functionNameOf(fnNode) ?? "?";
   const paramListNode = unwrapped.paramListNode;
-  const returnType = parseFunctionReturnType(fnNode, unwrapped.pointerDepth);
-
   const parentScope = globalScope ?? currentGlobalScope;
+  const returnType = parseFunctionReturnType(
+    fnNode,
+    unwrapped.pointerDepth,
+    (n) => parentScope?.lookupTypedef(n),
+    unwrapped.returnFnParamListNode,
+  );
   const scope = new Scope(parentScope, memory);
   // Phase 6.2: propagate struct definitions into the function's scope
   if (structDefs) {
@@ -1289,13 +1818,9 @@ function* callFunction(
     const typeNode = paramNode.childForFieldName("type");
     const declaratorNode = paramNode.childForFieldName("declarator");
     if (!declaratorNode) return null;
-    if (typeNode?.type === "struct_specifier") {
-      const structName = typeNode.childForFieldName("name")?.text;
-      if (!structName) return null;
-      return resolveDeclarator(declaratorNode, { kind: "struct", name: structName });
-    }
-    const baseType = mapPrimitiveType(typeNode?.text);
-    return resolveDeclarator(declaratorNode, baseType);
+    const typeSpec = resolveBaseTypeNode(typeNode, (n) => scope.lookupTypedef(n));
+    const resolved = resolveDeclarator(declaratorNode, typeSpec.baseType, hasConstQualifier(paramNode), (n) => scope.lookupTypedef(n));
+    return resolved ? mergeResolvedWithTypedef(resolved, typeSpec) : null;
   });
 
   if (args.length !== resolvedParams.length) {
@@ -1313,6 +1838,23 @@ function* callFunction(
   resolvedParams.forEach((resolved, index) => {
     if (!resolved) return;
     const argVal = args[index];
+    if (typeof resolved.type !== "string" && resolved.type.kind === "function-pointer") {
+      if (argVal && isFunctionPointer(argVal)) {
+        if (argVal.functionName !== null) {
+          assertFunctionSignatureCompatible(resolved.type.signature, argVal.pointerType.signature, fnNode);
+        }
+        scope.declare(resolved.name, functionPointerValue(resolved.type.signature, argVal.functionName));
+        return;
+      }
+      if ((argVal && isScalar(argVal) && argVal.value === 0) || (argVal && isPointer(argVal) && argVal.target === null)) {
+        scope.declare(resolved.name, functionPointerValue(resolved.type.signature, null));
+        return;
+      }
+      throw new InterpreterError(
+        `Incompatible argument for function pointer parameter "${resolved.name}" in "${name}": expected ${formatFunctionPointerType(resolved.type.signature)}`,
+        fnNode,
+      );
+    }
     if (typeof resolved.type !== "string" && resolved.type.kind === "pointer") {
       if (argVal && isPointer(argVal)) {
         if (
@@ -1324,7 +1866,17 @@ function* callFunction(
             fnNode,
           );
         }
-        scope.declare(resolved.name, pointerValue(resolved.type.pointee, argVal.target, argVal.dimensions));
+        if (argVal.target !== null) {
+          assertPointerQualifierCompatible(resolved.type, argVal.pointerType, fnNode);
+        }
+        scope.declare(
+          resolved.name,
+          pointerValue(resolved.type.pointee, argVal.target, argVal.dimensions, {
+            isConst: resolved.type.isConst,
+            pointeeConst: resolved.type.pointeeConst,
+          }),
+        );
+        if (resolved.isConstVar) scope.markConstVar(resolved.name);
         scope.memory.recordPointerAssign(resolved.name, argVal.target);
         return;
       }
@@ -1402,6 +1954,21 @@ function* callFunction(
 
   callStack.pop();
   if (returnValue !== undefined) {
+    if (typeof returnType !== "string" && returnType.kind === "function-pointer") {
+      if (isFunctionPointer(returnValue)) {
+        if (returnValue.functionName !== null) {
+          assertFunctionSignatureCompatible(returnType.signature, returnValue.pointerType.signature, fnNode);
+        }
+        return functionPointerValue(returnType.signature, returnValue.functionName);
+      }
+      if ((isScalar(returnValue) && returnValue.value === 0) || (isPointer(returnValue) && returnValue.target === null)) {
+        return functionPointerValue(returnType.signature, null);
+      }
+      throw new InterpreterError(
+        `Incompatible return value in "${name}": expected ${formatFunctionPointerType(returnType.signature)}`,
+        fnNode,
+      );
+    }
     if (typeof returnType !== "string" && returnType.kind === "pointer") {
       if (isPointer(returnValue)) {
         if (
@@ -1428,6 +1995,7 @@ function* callFunction(
   if (returnType === "void") return undefined;
   if (typeof returnType === "string") return defaultValueForType(returnType);
   if (returnType.kind === "pointer") return defaultPointerValue(returnType.pointee);
+  if (returnType.kind === "function-pointer") return functionPointerValue(returnType.signature, null);
   return undefined;
 }
 
@@ -1458,6 +2026,18 @@ function* executeStatement(
     case "declaration": {
       yield makeStep(node, "statement", callStack, scope, truncate(node.text));
       yield* executeDeclaration(node, scope, functions, callStack);
+      return NORMAL;
+    }
+
+    case "type_definition": {
+      yield makeStep(node, "statement", callStack, scope, truncate(node.text));
+      processTypeDefinition(
+        node,
+        globalStructDefs,
+        (n, d) => scope.defineStruct(n, d),
+        (n, d) => scope.defineTypedef(n, d),
+        (n) => scope.lookupTypedef(n),
+      );
       return NORMAL;
     }
 
@@ -1709,7 +2289,9 @@ function zeroInitializeStructAtAddress(
     const fieldDefault =
       typeof field.type === "string"
         ? defaultValueForType(field.type)
-        : defaultPointerValue(field.type.pointee);
+        : field.type.kind === "function-pointer"
+          ? functionPointerValue(field.type.signature, null)
+          : defaultPointerValue(field.type.pointee);
     for (let i = 0; i < count; i++) {
       const slotAddr: Address = { ...fieldAddr, slot: fieldAddr.slot + i };
       scope.memory.writeDefault(slotAddr, fieldDefault);
@@ -1810,7 +2392,18 @@ function* initializeStructField(
   }
 
   const val = yield* evaluate(initExpr, scope, functions, callStack);
-  if (typeof field.type !== "string" && field.type.kind === "pointer") {
+  if (typeof field.type !== "string" && field.type.kind === "function-pointer") {
+    if (isFunctionPointer(val)) {
+      if (val.functionName !== null) {
+        assertFunctionSignatureCompatible(field.type.signature, val.pointerType.signature, initExpr);
+      }
+      scope.memory.write(fieldAddr, functionPointerValue(field.type.signature, val.functionName));
+    } else if ((isScalar(val) && val.value === 0) || (isPointer(val) && val.target === null)) {
+      scope.memory.write(fieldAddr, functionPointerValue(field.type.signature, null));
+    } else {
+      throw new InterpreterError(`Cannot initialize function pointer field "${field.name}" with non-function value`, initExpr);
+    }
+  } else if (typeof field.type !== "string" && field.type.kind === "pointer") {
     if (isPointer(val)) {
       scope.memory.write(fieldAddr, pointerValue(field.type.pointee, val.target));
     } else if (isScalar(val) && val.value === 0) {
@@ -1842,6 +2435,34 @@ function* initializeStructAtAddress(
 
   if (valueNode.type === "initializer_list") {
     const children = namedChildren(valueNode);
+    if (structDef.isUnion) {
+      if (children.length > 1) {
+        throw new InterpreterError(
+          `Excess elements in union "${structDef.name}" initializer (unions can only initialize one member)`,
+          children[1],
+        );
+      }
+      if (children.length === 1) {
+        const child = children[0];
+        if (child.type === "initializer_pair") {
+          const designatorNode = child.childForFieldName("designator");
+          const valNode = child.childForFieldName("value");
+          if (!designatorNode || !valNode) throw new InterpreterError("Invalid designated initializer", child);
+          const fieldName = designatorNode.text.replace(/^\./, "").trim();
+          const field = structDef.fields.find((f) => f.name === fieldName);
+          if (!field) throw new InterpreterError(`union ${structDef.name} has no member named "${fieldName}"`, designatorNode);
+          const fieldAddr: Address = { ...baseAddress, slot: baseAddress.slot + field.slotOffset };
+          yield* initializeStructField(field, fieldAddr, valNode, labelPrefix, scope, functions, callStack);
+          scope.memory.setActiveUnionMember(baseAddress, field.name);
+        } else if (structDef.fields.length > 0) {
+          const firstField = structDef.fields[0];
+          const fieldAddr: Address = { ...baseAddress, slot: baseAddress.slot + firstField.slotOffset };
+          yield* initializeStructField(firstField, fieldAddr, child, labelPrefix, scope, functions, callStack);
+          scope.memory.setActiveUnionMember(baseAddress, firstField.name);
+        }
+      }
+      return;
+    }
     const seenDesignated = new Set<string>();
     let positionalIdx = 0;
 
@@ -1917,26 +2538,26 @@ function* executeDeclaration(
 
   // Phase 6.2: struct definition inside a function body — e.g.
   // `struct Node { int data; struct Node *next; };`
-  if (typeNode?.type === "struct_specifier" && typeNode.childForFieldName("body")) {
+  if ((typeNode?.type === "struct_specifier" || typeNode?.type === "union_specifier") && typeNode.childForFieldName("body")) {
     const existingDefs = new Map<string, StructDefinition>(globalStructDefs);
-    const def = parseStructDefinition(typeNode, existingDefs);
+    const def = parseStructDefinition(typeNode, existingDefs, (n) => scope.lookupTypedef(n));
     if (def) {
       scope.defineStruct(def.name, def);
     }
-    // If this is a bare struct definition (no variable declared), we're done
+    // If this is a bare struct/union definition (no variable declared), we're done
     const nonTypeChildren = namedChildren(node).filter((c) => c.id !== typeNode.id);
     if (nonTypeChildren.length === 0) return;
   }
 
-  // Phase 6.2: check if the type is a struct reference
-  const isStructType = typeNode?.type === "struct_specifier";
-  const structName = isStructType ? typeNode?.childForFieldName("name")?.text : undefined;
-  const baseType: CType | CStructPointee =
-    isStructType && structName ? { kind: "struct", name: structName } : mapPrimitiveType(typeNode?.text);
+  // Phase 6.2 & P2.1: resolve struct, typedef, or primitive type
+  const typeSpec = resolveBaseTypeNode(typeNode, (n) => scope.lookupTypedef(n));
+  const baseIsConst = hasConstQualifier(node);
 
   // Collect all declarator nodes (handles multi-variable declarations like int x = 2, y = 0;)
   const typeId = typeNode?.id;
-  const declarators = namedChildren(node).filter((c) => typeId === undefined || c.id !== typeId);
+  const declarators = namedChildren(node).filter(
+    (c) => (typeId === undefined || c.id !== typeId) && c.type !== "type_qualifier",
+  );
   if (declarators.length === 0) {
     const fallback = node.childForFieldName("declarator");
     if (fallback) declarators.push(fallback);
@@ -1949,10 +2570,11 @@ function* executeDeclaration(
     const valueNode = isInit ? declarator.childForFieldName("value") : null;
     if (!innerDeclarator) unsupported(declarator, "missing variable name");
 
-    const resolved = resolveDeclarator(innerDeclarator, baseType);
-    if (!resolved) {
+    const resolvedRaw = resolveDeclarator(innerDeclarator, typeSpec.baseType, baseIsConst, (n) => scope.lookupTypedef(n));
+    if (!resolvedRaw) {
       unsupported(innerDeclarator, "only simple variables, pointers, and arrays are supported (no function pointers)");
     }
+    const resolved = mergeResolvedWithTypedef(resolvedRaw, typeSpec);
 
     // 1. Array declaration (primitive array, struct array, or pointer array)
     if (resolved.arraySize !== undefined) {
@@ -1987,6 +2609,32 @@ function* executeDeclaration(
         continue;
       }
 
+      if (typeof resolved.type !== "string" && resolved.type.kind === "function-pointer") {
+        // P2.6: Array of function pointers: `int (*ops[2])(int, int);`
+        const sig = resolved.type.signature;
+        const baseAddress = scope.memory.allocateStackArray(
+          resolved.name,
+          resolved.arraySize,
+          functionPointerValue(sig, null),
+          resolved.dimensions,
+        );
+        if (valueNode && valueNode.type === "initializer_list") {
+          const initChildren = namedChildren(valueNode);
+          for (let i = 0; i < Math.min(initChildren.length, resolved.arraySize); i++) {
+            const elemVal = yield* evaluate(initChildren[i], scope, functions, callStack);
+            if (isFunctionPointer(elemVal)) {
+              if (elemVal.functionName !== null) {
+                assertFunctionSignatureCompatible(sig, elemVal.pointerType.signature, initChildren[i]);
+              }
+              scope.memory.write({ ...baseAddress, slot: i }, functionPointerValue(sig, elemVal.functionName));
+            }
+          }
+        }
+        const arrVal = arrayValue(resolved.type, baseAddress, resolved.arraySize, resolved.dimensions);
+        scope.declareArray(resolved.name, arrVal);
+        continue;
+      }
+
       if (typeof resolved.type !== "string" && resolved.type.kind === "pointer") {
         // Array of pointers: `struct Node *arr[3];` or `int *arr[3];`
         const elemPointee = resolved.type.pointee;
@@ -2012,6 +2660,9 @@ function* executeDeclaration(
       }
 
       // Primitive array (1D or 2D)
+      if (resolved.type === "void") {
+        throw new InterpreterError(`Cannot declare array "${resolved.name}" with incomplete element type void`, node);
+      }
       const primType = resolved.type;
       const baseAddress = scope.memory.allocateStackArray(
         resolved.name,
@@ -2045,6 +2696,7 @@ function* executeDeclaration(
       }
       const arrVal = arrayValue(primType, baseAddress, resolved.arraySize, resolved.dimensions);
       scope.declareArray(resolved.name, arrVal);
+      if (resolved.isConstVar) scope.markConstVar(resolved.name);
       continue;
     }
 
@@ -2066,11 +2718,15 @@ function* executeDeclaration(
         functions,
         callStack,
       );
-      scope.declareStruct(resolved.name, pointerValue(resolved.type, baseAddress));
+      scope.declareStruct(resolved.name, pointerValue(resolved.type, baseAddress, undefined, resolved.isConstVar ? { pointeeConst: true } : undefined));
+      if (resolved.isConstVar) scope.markConstVar(resolved.name);
       continue;
     }
 
     // 3. Scalar or pointer variable declaration (`int x`, `struct Node *p`, `struct Node **pp`, `int (*p)[3]`)
+    if (resolved.type === "void") {
+      throw new InterpreterError(`Cannot declare variable "${resolved.name}" with incomplete type void`, innerDeclarator);
+    }
     const value = valueNode
       ? yield* evaluate(valueNode, scope, functions, callStack)
       : defaultForResolvedType(resolved.type);
@@ -2086,11 +2742,48 @@ function* executeDeclaration(
       }
       return [1, ...resolved.pointerDimensions];
     };
+    if (
+      typeof resolved.type !== "string" &&
+      resolved.type.kind === "pointer" &&
+      isPointer(value) &&
+      value.target !== null
+    ) {
+      if (!pointerTypesCompatible(resolved.type.pointee, value.pointerType.pointee)) {
+        throw new InterpreterError(
+          `Incompatible pointer initialization for "${resolved.name}": expected ${formatCType(resolved.type)}, got ${formatCType(value.pointerType)}`,
+          node,
+        );
+      }
+      assertPointerQualifierCompatible(resolved.type, value.pointerType, node);
+    }
+    if (typeof resolved.type !== "string" && resolved.type.kind === "function-pointer") {
+      if (isFunctionPointer(value)) {
+        if (value.functionName !== null) {
+          assertFunctionSignatureCompatible(resolved.type.signature, value.pointerType.signature, node);
+        }
+        scope.declare(resolved.name, functionPointerValue(resolved.type.signature, value.functionName));
+        if (resolved.isConstVar) scope.markConstVar(resolved.name);
+        continue;
+      }
+      if ((isScalar(value) && value.value === 0) || (isPointer(value) && value.target === null)) {
+        scope.declare(resolved.name, functionPointerValue(resolved.type.signature, null));
+        if (resolved.isConstVar) scope.markConstVar(resolved.name);
+        continue;
+      }
+      throw new InterpreterError(
+        `Incompatible function pointer initialization for "${resolved.name}": expected ${formatFunctionPointerType(resolved.type.signature)}`,
+        node,
+      );
+    }
     const finalValue =
       typeof resolved.type !== "string" && resolved.type.kind === "pointer" && isPointer(value)
-        ? pointerValue(resolved.type.pointee, value.target, resolvedDims(value))
+        ? pointerValue(resolved.type.pointee, value.target, resolvedDims(value), {
+            isConst: resolved.type.isConst,
+            pointeeConst: resolved.type.pointeeConst,
+          })
         : value;
     scope.declare(resolved.name, finalValue);
+    if (resolved.isConstVar) scope.markConstVar(resolved.name);
     if (finalValue.kind === "pointer") scope.memory.recordPointerAssign(resolved.name, finalValue.target);
   }
 }
@@ -2158,12 +2851,18 @@ function* evaluate(node: SyntaxNode, scope: Scope, functions: Map<string, Syntax
       if (node.text === "NULL") return pointerValue("int", null);
       const value = scope.lookup(node.text);
       if (value === undefined) {
+        const fnNode = functions.get(node.text);
+        if (fnNode) {
+          const sig = extractFunctionSignature(fnNode, (n) => scope.lookupTypedef(n));
+          return functionPointerValue(sig, node.text);
+        }
         throw new InterpreterError(`Use of undeclared variable "${node.text}"`, node);
       }
       // Phase 6: array-to-pointer decay — evaluating an array name
       // produces a pointer to its first element, matching C semantics.
       if (isArray(value)) {
-        return pointerValue(value.elementType, value.baseAddress, value.dimensions ?? [value.length]);
+        const isConst = scope.isConstVar(node.text);
+        return pointerValue(value.elementType, value.baseAddress, value.dimensions ?? [value.length], isConst ? { pointeeConst: true } : undefined);
       }
       return value;
     }
@@ -2177,6 +2876,17 @@ function* evaluate(node: SyntaxNode, scope: Scope, functions: Map<string, Syntax
       if (operator === "&&" && !isTruthy(left)) return cBool(false);
       if (operator === "||" && isTruthy(left)) return cBool(true);
       const right = yield* evaluate(rightNode, scope, functions, callStack);
+
+      if (isFunctionPointer(left) || isFunctionPointer(right)) {
+        if (operator === "==" || operator === "!=") {
+          const leftName = isFunctionPointer(left) ? left.functionName : isPointer(left) && left.target === null ? null : undefined;
+          const rightName = isFunctionPointer(right) ? right.functionName : isPointer(right) && right.target === null ? null : undefined;
+          if (leftName !== undefined && rightName !== undefined) {
+            return cBool(operator === "==" ? leftName === rightName : leftName !== rightName);
+          }
+        }
+        throw new InterpreterError(`Invalid operation "${operator}" on function pointer`, node);
+      }
 
       if (isPointer(left) || isPointer(right)) {
         if (isPointer(left) && isPointer(right)) {
@@ -2263,6 +2973,10 @@ function* evaluate(node: SyntaxNode, scope: Scope, functions: Map<string, Syntax
         // Phase 5.2: clear diagnostic instead of generic "unsupported"
         throw new InterpreterError(`Invalid pointer operation: unary "${operator}" cannot be applied to a pointer`, node);
       }
+      if (isFunctionPointer(argument)) {
+        if (operator === "!") return cBool(!isTruthy(argument));
+        throw new InterpreterError(`Invalid operation: unary "${operator}" cannot be applied to a function pointer`, node);
+      }
       if (isArray(argument)) {
         unsupported(node, `"${operator}" is not supported on an array`);
       }
@@ -2276,17 +2990,26 @@ function* evaluate(node: SyntaxNode, scope: Scope, functions: Map<string, Syntax
       if (operator === "&") {
         if (argumentNode.type === "identifier") {
           const address = scope.lookupAddress(argumentNode.text);
-          if (!address) throw new InterpreterError(`Use of undeclared variable "${argumentNode.text}"`, argumentNode);
+          if (!address) {
+            const fnNode = functions.get(argumentNode.text);
+            if (fnNode) {
+              const sig = extractFunctionSignature(fnNode, (n) => scope.lookupTypedef(n));
+              return functionPointerValue(sig, argumentNode.text);
+            }
+            throw new InterpreterError(`Use of undeclared variable "${argumentNode.text}"`, argumentNode);
+          }
           const existing = scope.lookup(argumentNode.text)!;
           if (scope.isStructVarName(argumentNode.text) && isPointer(existing)) {
             return existing;
           }
+          const isConst = scope.isConstVar(argumentNode.text);
           if (existing.kind === "array") {
             const dims = existing.dimensions ?? [existing.length];
-            return pointerValue(existing.elementType, address, [1, ...dims]);
+            return pointerValue(existing.elementType, address, [1, ...dims], isConst ? { pointeeConst: true } : undefined);
           }
-          const pointeeType: CType | CPointerType | CStructPointee = existing.kind === "pointer" ? existing.pointerType : existing.type;
-          return pointerValue(pointeeType, address);
+          const pointeeType: CType | CPointerType | CStructPointee | CFunctionPointerType =
+            existing.kind === "pointer" || existing.kind === "function-pointer" ? existing.pointerType : existing.type;
+          return pointerValue(pointeeType, address, undefined, isConst ? { pointeeConst: true } : undefined);
         }
 
         if (argumentNode.type === "subscript_expression") {
@@ -2309,8 +3032,7 @@ function* evaluate(node: SyntaxNode, scope: Scope, functions: Map<string, Syntax
 
         if (argumentNode.type === "field_expression") {
           const { address: fieldAddr, field } = yield* resolveFieldInfo(argumentNode, scope, functions, callStack);
-          const pointeeType: CType | CPointerType | CStructPointee = field.type;
-          return pointerValue(pointeeType, fieldAddr);
+          return pointerValue(field.type, fieldAddr);
         }
 
         unsupported(node, "Unsupported address-of expression: the address-of operator (&) is only supported on a variable, array element, or struct field");
@@ -2318,6 +3040,10 @@ function* evaluate(node: SyntaxNode, scope: Scope, functions: Map<string, Syntax
 
       if (operator === "*") {
         const pointer = yield* evaluate(argumentNode, scope, functions, callStack);
+        if (isFunctionPointer(pointer)) {
+          if (pointer.functionName === null) throw new InterpreterError("Null function pointer dereference", node);
+          return pointer;
+        }
         if (!isPointer(pointer)) throw new InterpreterError("Cannot dereference a non-pointer value", node);
         return dereference(pointer, scope, node);
       }
@@ -2332,6 +3058,16 @@ function* evaluate(node: SyntaxNode, scope: Scope, functions: Map<string, Syntax
       const isPrefix = node.child(0)?.text === operator || node.child(0)?.type === operator;
 
       const lvalue = yield* resolveLValue(argumentNode, scope, functions, callStack);
+      if (lvalue.varName && scope.isConstVar(lvalue.varName)) {
+        throw new InterpreterError(`Cannot modify const-qualified variable "${lvalue.varName}"`, node);
+      }
+      const unwrappedArg = unwrapParens(argumentNode);
+      if (unwrappedArg.type === "pointer_expression" && unwrappedArg.childForFieldName("operator")?.text === "*") {
+        const ptrVal = yield* evaluate(unwrappedArg.childForFieldName("argument")!, scope, functions, callStack);
+        if (isPointer(ptrVal) && ptrVal.pointerType.pointeeConst) {
+          throw new InterpreterError("Cannot modify value through a pointer to const", node);
+        }
+      }
       const current = lvalue.currentValue;
 
       let updated: CValue;
@@ -2364,6 +3100,12 @@ function* evaluate(node: SyntaxNode, scope: Scope, functions: Map<string, Syntax
         const pointer = yield* evaluate(pointerArgNode, scope, functions, callStack);
         if (!isPointer(pointer)) throw new InterpreterError("Cannot dereference a non-pointer value", targetLeftNode);
         if (pointer.target === null) throw new InterpreterError("Null pointer dereference", targetLeftNode);
+        if (pointer.pointerType.pointee === "void") {
+          throw new InterpreterError("Cannot dereference a void* pointer without casting to an object pointer type", targetLeftNode);
+        }
+        if (pointer.pointerType.pointeeConst) {
+          throw new InterpreterError("Cannot modify value through a pointer to const", targetLeftNode);
+        }
         assertDereferenceInBounds(pointer.target, scope, targetLeftNode);
         const right = yield* evaluate(rightNode, scope, functions, callStack);
         if (
@@ -2389,6 +3131,9 @@ function* evaluate(node: SyntaxNode, scope: Scope, functions: Map<string, Syntax
         const arrVal = yield* evaluate(arrNode, scope, functions, callStack);
         const idxVal = yield* evaluate(idxNode, scope, functions, callStack);
         if (!isPointer(arrVal)) throw new InterpreterError("Subscript requires a pointer or array", arrNode);
+        if (arrVal.pointerType.pointeeConst || (arrNode.type === "identifier" && scope.isConstVar(arrNode.text))) {
+          throw new InterpreterError("Cannot modify const-qualified element", targetLeftNode);
+        }
         if (!isScalar(idxVal)) throw new InterpreterError("Array index must be an integer", idxNode);
         if (arrVal.dimensions && arrVal.dimensions.length > 0) {
           const maxDim = arrVal.dimensions[0];
@@ -2411,19 +3156,50 @@ function* evaluate(node: SyntaxNode, scope: Scope, functions: Map<string, Syntax
           return assignStructValue(target.pointerType.pointee.name, target.target, right, scope, node);
         }
         const existingAtTarget = scope.memory.read(target.target);
-        const newValue =
-          operator === "="
-            ? isPointer(existingAtTarget) && isPointer(right)
-              ? pointerValue(existingAtTarget.pointerType.pointee, right.target)
-              : right
-            : applyBinaryOp(operator.slice(0, -1), existingAtTarget as CScalarValue, right as CScalarValue);
+        let newValue: CValue;
+        if (operator === "=") {
+          if (isFunctionPointer(existingAtTarget)) {
+            if (isFunctionPointer(right)) {
+              if (right.functionName !== null) {
+                assertFunctionSignatureCompatible(existingAtTarget.pointerType.signature, right.pointerType.signature, node);
+              }
+              newValue = functionPointerValue(existingAtTarget.pointerType.signature, right.functionName);
+            } else if ((isScalar(right) && right.value === 0) || (isPointer(right) && right.target === null)) {
+              newValue = functionPointerValue(existingAtTarget.pointerType.signature, null);
+            } else {
+              throw new InterpreterError("Cannot assign non-function value to function pointer", node);
+            }
+          } else if (isPointer(existingAtTarget) && isPointer(right)) {
+            newValue = pointerValue(existingAtTarget.pointerType.pointee, right.target);
+          } else {
+            newValue = right;
+          }
+        } else {
+          newValue = applyBinaryOp(operator.slice(0, -1), existingAtTarget as CScalarValue, right as CScalarValue);
+        }
         scope.memory.write(target.target, newValue);
         return newValue;
       }
 
-      // Phase 6.2: field_expression assignment — `n.data = 42` or `head->data = 10`
+      // Phase 6.2 & P2.4: field_expression assignment — `n.data = 42` or `head->data = 10` or union member write
       if (targetLeftNode.type === "field_expression") {
+        const argExpr = targetLeftNode.childForFieldName("argument")!;
+        const baseCheck = yield* evaluate(argExpr, scope, functions, callStack);
+        if (isPointer(baseCheck) && baseCheck.pointerType.pointeeConst) {
+          throw new InterpreterError("Cannot modify member of a const-qualified structure", targetLeftNode);
+        }
         const { address: fieldAddr, field } = yield* resolveFieldInfo(targetLeftNode, scope, functions, callStack);
+        if (
+          isPointer(baseCheck) &&
+          baseCheck.target &&
+          typeof baseCheck.pointerType.pointee !== "string" &&
+          baseCheck.pointerType.pointee.kind === "struct"
+        ) {
+          const aggDef = scope.lookupStruct(baseCheck.pointerType.pointee.name);
+          if (aggDef?.isUnion) {
+            scope.memory.setActiveUnionMember(baseCheck.target, field.name);
+          }
+        }
         if (field.arraySize !== undefined) {
           throw new InterpreterError(`Cannot assign directly to array field "${field.name}"`, targetLeftNode);
         }
@@ -2434,7 +3210,18 @@ function* evaluate(node: SyntaxNode, scope: Scope, functions: Map<string, Syntax
         const existingVal = scope.memory.read(fieldAddr);
         let newValue: CValue;
         if (operator === "=") {
-          if (isPointer(existingVal) && isPointer(right)) {
+          if (typeof field.type !== "string" && field.type.kind === "function-pointer") {
+            if (isFunctionPointer(right)) {
+              if (right.functionName !== null) {
+                assertFunctionSignatureCompatible(field.type.signature, right.pointerType.signature, node);
+              }
+              newValue = functionPointerValue(field.type.signature, right.functionName);
+            } else if ((isScalar(right) && right.value === 0) || (isPointer(right) && right.target === null)) {
+              newValue = functionPointerValue(field.type.signature, null);
+            } else {
+              throw new InterpreterError(`Cannot assign non-function value to function pointer field "${field.name}"`, node);
+            }
+          } else if (isPointer(existingVal) && isPointer(right)) {
             newValue = pointerValue(existingVal.pointerType.pointee, right.target);
           } else {
             newValue = right;
@@ -2448,6 +3235,9 @@ function* evaluate(node: SyntaxNode, scope: Scope, functions: Map<string, Syntax
 
       if (targetLeftNode.type !== "identifier") {
         unsupported(targetLeftNode, "only assignment to simple variables, *pointer, arr[i], or struct fields is supported");
+      }
+      if (scope.isConstVar(targetLeftNode.text)) {
+        throw new InterpreterError(`Cannot assign to const-qualified variable "${targetLeftNode.text}"`, node);
       }
       const right = yield* evaluate(rightNode, scope, functions, callStack);
       const current = scope.lookup(targetLeftNode.text);
@@ -2464,8 +3254,27 @@ function* evaluate(node: SyntaxNode, scope: Scope, functions: Map<string, Syntax
       }
       let newValue: CValue;
       if (operator === "=") {
-        if (current && isPointer(current) && isPointer(right)) {
-          newValue = pointerValue(current.pointerType.pointee, right.target, right.dimensions ?? current.dimensions);
+        if (current && isFunctionPointer(current)) {
+          if (isFunctionPointer(right)) {
+            if (right.functionName !== null) {
+              assertFunctionSignatureCompatible(current.pointerType.signature, right.pointerType.signature, node);
+            }
+            newValue = functionPointerValue(current.pointerType.signature, right.functionName);
+          } else if ((isScalar(right) && right.value === 0) || (isPointer(right) && right.target === null)) {
+            newValue = functionPointerValue(current.pointerType.signature, null);
+          } else {
+            throw new InterpreterError(`Incompatible assignment to function pointer "${targetLeftNode.text}"`, node);
+          }
+        } else if (current && isPointer(current) && isPointer(right)) {
+          if (right.target !== null) {
+            assertPointerQualifierCompatible(current.pointerType, right.pointerType, node);
+          }
+          newValue = pointerValue(
+            current.pointerType.pointee,
+            right.target,
+            right.dimensions ?? current.dimensions,
+            { isConst: current.pointerType.isConst, pointeeConst: current.pointerType.pointeeConst },
+          );
         } else {
           newValue = right;
         }
@@ -2492,10 +3301,27 @@ function* evaluate(node: SyntaxNode, scope: Scope, functions: Map<string, Syntax
       const typeNode = node.childForFieldName("type");
       const valueNode = node.childForFieldName("value");
       const value = yield* evaluate(valueNode ?? namedChildren(node)[1]!, scope, functions, callStack);
-      if (typeNode && isPointer(value)) {
-        const structName = sizeofStructName(typeNode);
-        if (structName) {
+      if (typeNode) {
+        const lookup = (n: string) => scope.lookupTypedef(n);
+        const ptrPointee = sizeofPointerPointee(typeNode, lookup);
+        if (ptrPointee !== null) {
+          if (isPointer(value)) {
+            return pointerValue(ptrPointee, value.target, value.dimensions);
+          }
+          if (isScalar(value) && value.value === 0) {
+            return pointerValue(ptrPointee, null);
+          }
+          throw new InterpreterError("Cannot cast non-zero scalar to a pointer type", node);
+        }
+        const structName = sizeofStructName(typeNode, lookup);
+        if (structName && isPointer(value)) {
           return pointerValue({ kind: "struct", name: structName }, value.target);
+        }
+        if (isScalar(value)) {
+          const typeChild = typeNode.childForFieldName("type");
+          const targetPrim = mapPrimitiveType(typeChild?.text ?? typeNode.text);
+          const num = targetPrim === "int" || targetPrim === "char" ? Math.trunc(value.value) : value.value;
+          return scalar(targetPrim, num);
         }
       }
       return value;
@@ -2516,8 +3342,25 @@ function* evaluate(node: SyntaxNode, scope: Scope, functions: Map<string, Syntax
       if (name === "calloc") return yield* callCalloc(node, argNodes, scope, functions, callStack);
       if (name === "realloc") return yield* callRealloc(node, argNodes, scope, functions, callStack);
       if (name === "free") return yield* callFree(node, argNodes, scope, functions, callStack);
+      if (name === "memcpy") return yield* callMemoryCopy("memcpy", false, node, argNodes, scope, functions, callStack);
+      if (name === "memmove") return yield* callMemoryCopy("memmove", true, node, argNodes, scope, functions, callStack);
 
-      const fn = functions.get(name);
+      let fn = functionNode.type === "identifier" && !scope.lookup(name) ? functions.get(name) : undefined;
+      if (!fn) {
+        // P2.6: indirect call through a function pointer (`op(a, b)`, `(*op)(a, b)`, `ops[i](a, b)`, `calc.op(a, b)`, `calcPtr->op(a, b)`)
+        const canEvaluateTarget =
+          functionNode.type !== "identifier" || scope.lookup(name) !== undefined;
+        if (canEvaluateTarget) {
+          const calleeVal = yield* evaluate(functionNode, scope, functions, callStack);
+          if (!isFunctionPointer(calleeVal)) {
+            throw new InterpreterError(`Called object "${name}" is not a function or function pointer`, node);
+          }
+          if (calleeVal.functionName === null) {
+            throw new InterpreterError("Null function pointer call", node);
+          }
+          fn = functions.get(calleeVal.functionName);
+        }
+      }
       if (!fn) {
         if (isKnownLibraryFunction(name)) {
           unsupported(node, `calls to library functions like "${name}" aren't supported yet — Codevi covers user-defined functions, core control flow, basic stdio, and malloc/calloc/realloc/free only`);

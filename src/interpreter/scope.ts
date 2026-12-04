@@ -2,7 +2,7 @@ import type { Address } from "../memory/memory";
 import type { MemoryModel } from "../memory/memory";
 import type { CArrayValue, CValue } from "./values";
 import { CRuntimeError } from "./values";
-import type { StructDefinition } from "./types";
+import type { StructDefinition, TypedefDefinition } from "./types";
 
 /**
  * A block-scoped *symbol table* — matching real C block scoping (a `{ }`
@@ -32,8 +32,12 @@ export class Scope {
    * by tag name (`"Node"` for `struct Node`). Chains to parent scope so
    * struct definitions at outer scopes are visible in inner blocks. */
   private readonly structDefs = new Map<string, StructDefinition>();
+  /** P2.1: typedef alias registry — chains to parent scope for lexical shadowing. */
+  private readonly typedefs = new Map<string, TypedefDefinition>();
   /** Phase 6.2/6.3: names that are stack struct variables (not raw pointer variables). */
   private readonly structVarNames = new Set<string>();
+  /** P2.2: names of variables declared as const (scalar, struct, array, or const pointer). */
+  private readonly constVarNames = new Set<string>();
   readonly memory: MemoryModel;
 
   /** Child scopes only need a parent — they inherit its MemoryModel
@@ -172,5 +176,30 @@ export class Scope {
    * outward through enclosing scopes (matching C's scoping rules). */
   lookupStruct(name: string): StructDefinition | undefined {
     return this.structDefs.get(name) ?? this.parent?.lookupStruct(name);
+  }
+
+  /** P2.1: registers a typedef alias in this scope; rejects conflicting redefinitions in the same scope. */
+  defineTypedef(name: string, def: TypedefDefinition): void {
+    const existing = this.typedefs.get(name);
+    if (existing && JSON.stringify(existing) !== JSON.stringify(def)) {
+      throw new CRuntimeError(`Conflicting typedef declaration for "${name}"`);
+    }
+    this.typedefs.set(name, def);
+  }
+
+  /** P2.1: looks up a typedef alias by name, searching outward through enclosing scopes. */
+  lookupTypedef(name: string): TypedefDefinition | undefined {
+    return this.typedefs.get(name) ?? this.parent?.lookupTypedef(name);
+  }
+
+  /** P2.2: marks a variable as const-qualified in this scope. */
+  markConstVar(name: string): void {
+    this.constVarNames.add(name);
+  }
+
+  /** P2.2: checks whether `name` is const-qualified in this scope chain. */
+  isConstVar(name: string): boolean {
+    if (this.bindings.has(name)) return this.constVarNames.has(name);
+    return this.parent?.isConstVar(name) ?? false;
   }
 }

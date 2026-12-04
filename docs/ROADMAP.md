@@ -19,6 +19,8 @@
     - [x] **Phase 4.1 Basic C stdio** — `printf`, `scanf` (interactive pause), `puts`, `putchar`, `getchar`.
 5.  [x] **Pointers & Dynamic Memory** — `&`, `*`, `**`, `malloc`/`calloc`/`realloc`/`free`, simulated address space (`S001`, `H001`), safety errors (double-free, use-after-free).
 6.  [x] **Pointer Visualization & Comprehensive Memory Model**
+    - [x] **P1: Advanced Structure & Array Integration** — Struct copying, `int (*ptr)[N]`, struct pointer arithmetic with one-past pointer formation, dynamic struct arrays, dynamic pointer arrays, struct value/pointer args & returns.
+    - [x] **P2: Advanced C Language Support** — `typedef` aliases, `const`-qualified pointers/structs, `void *` & explicit casts, `union` shared storage & active member tracking, `memcpy`/`memmove`, and function pointers.
     - [x] **Phase 6.0 Core Pointer View** — Interactive SVG graph, outward stack-to-stack connector loops, `%p` location vs target address distinction, pointer arithmetic/subtraction, 9-theme design system.
     - [x] **Phase 6.1 Array Visualization** — 1D and 2D stack arrays, active index tracking (`i ▾`), boundary cues, per-step read/write access highlighting.
     - [x] **Phase 6.2 Linked List Support** — Struct definitions, field access (`.`, `->`), heap-to-heap SVG connectors, linked-list traversal ordering, circular list cycle detection.

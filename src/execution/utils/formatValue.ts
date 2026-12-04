@@ -9,6 +9,9 @@ export function formatExecutionValue(value: ExecutionValue): string {
   if (value.kind === "pointer") {
     return value.target ? formatAddress(value.target) : "NULL";
   }
+  if (value.kind === "function-pointer") {
+    return value.functionName ? `fn:${value.functionName}` : "NULL";
+  }
   if (value.kind === "array") {
     const vals = value.values.map((v) => formatExecutionValue(v)).join(", ");
     return `{${vals}}`;

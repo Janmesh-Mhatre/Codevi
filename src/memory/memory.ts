@@ -112,6 +112,7 @@ export class MemoryModel {
   /** Phase 6: tracks stack arrays so pointer arithmetic can bounds-check
    * them — keyed by base address key (slot 0). */
   private readonly stackArrays = new Map<string, StackArrayAllocation>();
+  private readonly activeUnionMembers = new Map<string, string>();
   private nextStackId = 1;
   private nextHeapId = 1;
   readonly events: MemoryEvent[] = [];
@@ -248,6 +249,17 @@ export class MemoryModel {
     if (cell) {
       cell.label = label;
     }
+  }
+
+  /** P2.4: tracks the most recently written member of a union at `baseAddress`. */
+  setActiveUnionMember(baseAddress: Address, memberName: string): void {
+    this.activeUnionMembers.set(formatAddress(baseAddress), memberName);
+  }
+
+  getActiveUnionMembers(): Record<string, string> {
+    const out: Record<string, string> = {};
+    for (const [k, v] of this.activeUnionMembers) out[k] = v;
+    return out;
   }
 
   /** Looks up the allocation a given address belongs to (any slot of it

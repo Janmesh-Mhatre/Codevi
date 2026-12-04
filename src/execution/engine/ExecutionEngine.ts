@@ -1,5 +1,5 @@
 import { interpretProgram } from "../../interpreter/interpreter";
-import { formatPointerType, type CValue } from "../../interpreter/values";
+import { formatFunctionPointerType, formatPointerType, type CValue } from "../../interpreter/values";
 import { formatAddress, type Address } from "../../memory/memory";
 import type { InputRequest, InputResumeValue, InterpreterStep, StackFrameSnapshot } from "../../interpreter/types";
 import type { MemoryModel } from "../../memory/memory";
@@ -73,6 +73,13 @@ function toPlainValue(value: CValue, memory?: MemoryModel, includeStructValues =
       ...(structValues ? { structValues } : {}),
     };
   }
+  if (value.kind === "function-pointer") {
+    return {
+      kind: "function-pointer",
+      type: formatFunctionPointerType(value.pointerType.signature),
+      functionName: value.functionName,
+    };
+  }
   if (value.kind === "array") {
     const slotValues = memory ? memory.stackArraySlotValues(value.baseAddress) : [];
     const elemTypeStr =
@@ -80,7 +87,9 @@ function toPlainValue(value: CValue, memory?: MemoryModel, includeStructValues =
         ? value.elementType
         : value.elementType.kind === "struct"
           ? `struct ${value.elementType.name}`
-          : formatPointerType(value.elementType.pointee);
+          : value.elementType.kind === "function-pointer"
+            ? formatFunctionPointerType(value.elementType.signature)
+            : formatPointerType(value.elementType.pointee);
     const typeStr =
       value.dimensions && value.dimensions.length > 1
         ? `${elemTypeStr}${value.dimensions.map((d) => `[${d}]`).join("")}`
@@ -436,6 +445,7 @@ export function toExecutionStep(step: InterpreterStep): ExecutionStep {
     structDefs: step.structDefs,
     globalStructVarNames: step.globalStructVarNames,
     initializedSlots,
+    activeUnionMembers: step.activeUnionMembers,
     pointerView: computePointerViewData(
       callStack,
       heap,
@@ -667,9 +677,11 @@ export class ExecutionEngine {
     const description = returnValue
       ? returnValue.kind === "pointer"
         ? `${returnValue.type} (${returnValue.target ? formatAddress(returnValue.target) : "NULL"})`
-        : returnValue.kind === "array"
-          ? `${returnValue.type}`
-          : String(returnValue.value)
+        : returnValue.kind === "function-pointer"
+          ? `${returnValue.type} (${returnValue.functionName ?? "NULL"})`
+          : returnValue.kind === "array"
+            ? `${returnValue.type}`
+            : String(returnValue.value)
       : null;
     this.appendLog(description ? `Execution completed — returned ${description}` : "Execution completed", "info");
   }

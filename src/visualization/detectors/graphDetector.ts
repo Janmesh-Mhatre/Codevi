@@ -209,59 +209,98 @@ function detectAdjacencyListGraphs(
   frame: StackFrame,
 ): GraphModel[] {
   const models: GraphModel[] = [];
-  const allVars: [string, ExecutionValue][] = [
+  const allVars: [string, ExecutionValue][] = [];
+  const seenVarNames = new Set<string>();
+
+  for (const [k, v] of [
     ...Object.entries(frame.parameters),
     ...Object.entries(frame.locals),
     ...(step.globals ? Object.entries(step.globals) : []),
-  ];
+  ]) {
+    if (!seenVarNames.has(k)) {
+      seenVarNames.add(k);
+      allVars.push([k, v]);
+    }
+  }
 
-  const listKeywords = ["adj", "graph", "head", "adjlist", "neighbors", "list", "edges", "g"];
+  // Map heap blocks by ID for fast traversal
+  const heapMap = new Map<number, HeapBlock>();
+  for (const b of step.heap) {
+    if (b.active) heapMap.set(b.address.id, b);
+  }
+
+  const strongKeywords = ["adj", "graph", "adjlist", "neighbors", "edges"];
+  const weakKeywords = ["head", "list"];
 
   for (const [varName, val] of allVars) {
-    if (val.kind !== "array" || (val.dimensions && val.dimensions.length > 1)) {
-      continue;
-    }
-
-    const N = val.length;
-    if (N < 2 || N > 16) continue;
-
-    // Check if elements are pointers to struct Node
-    const isPointerArray =
-      val.values.every((elem) => elem.kind === "pointer") ||
-      (val.type && val.type.includes("*"));
-
-    if (!isPointerArray) continue;
-
     const lowerName = varName.toLowerCase();
-    const hasKeyword =
-      listKeywords.some((kw) => lowerName.includes(kw)) ||
-      lowerName === "g" ||
-      lowerName === "adj";
+    const hasStrongKeyword =
+      strongKeywords.some((kw) => lowerName.includes(kw)) ||
+      /^g\d*$/i.test(lowerName) ||
+      /^g_\d+$/i.test(lowerName);
+    const hasWeakKeyword = weakKeywords.some((kw) => lowerName.includes(kw));
 
-    if (!hasKeyword) continue;
+    if (!hasStrongKeyword && !hasWeakKeyword) continue;
 
-    // Map heap blocks by ID for fast traversal
-    const heapMap = new Map<number, HeapBlock>();
-    for (const b of step.heap) {
-      if (b.active) heapMap.set(b.address.id, b);
+    // Extract head pointers for each vertex 0..N-1
+    let headPointers: (ExecutionValue | undefined)[] | null = null;
+
+    if (val.kind === "array" && (!val.dimensions || val.dimensions.length <= 1)) {
+      const N = val.length;
+      if (N < 2 || N > 16) continue;
+
+      const isPointerArray =
+        val.values.every((elem) => elem.kind === "pointer" && !elem.structValues) ||
+        (val.type && val.type.includes("*") && !val.values.some((e) => e.kind === "pointer" && e.structValues));
+
+      const isStructArrayWithPointers = val.values.some(
+        (elem) => elem.kind === "pointer" && Array.isArray(elem.structValues),
+      );
+
+      if (isPointerArray) {
+        headPointers = val.values;
+      } else if (isStructArrayWithPointers) {
+        headPointers = val.values.map((elem) => {
+          if (elem.kind === "pointer" && elem.structValues) {
+            return elem.structValues.find((sv) => sv.kind === "pointer");
+          }
+          return undefined;
+        });
+      }
+    } else if (
+      val.kind === "pointer" &&
+      val.target &&
+      val.target.space === "heap" &&
+      heapMap.has(val.target.id)
+    ) {
+      // Form C: Dynamically allocated array of head pointers (e.g., struct Node **graph = malloc(...))
+      const block = heapMap.get(val.target.id)!;
+      const N = block.values.length;
+      if (N >= 2 && N <= 16 && block.values.every((v) => v.kind === "pointer")) {
+        headPointers = block.values;
+      }
     }
 
+    if (!headPointers) continue;
+
+    const N = headPointers.length;
     const nodes: GraphNode[] = [];
     const edges: GraphEdge[] = [];
+    const adjOut: number[][] = Array.from({ length: N }, () => []);
     let edgeCount = 0;
     let hasSelfLoops = false;
 
     for (let i = 0; i < N; i++) {
       const charLabel = N <= 26 ? String.fromCharCode(65 + i) : `${i}`;
       nodes.push({
-        id: `v_${i}`,
+        id: `${varName}_v_${i}`,
         label: `Node ${charLabel}`,
         value: i,
         type: "int",
-        metadata: { index: i },
+        metadata: { index: i, variableName: varName },
       });
 
-      const headVal = val.values[i];
+      const headVal = headPointers[i];
       if (headVal && headVal.kind === "pointer" && headVal.target && headVal.target.space === "heap") {
         let currBlockId: number | null = headVal.target.id;
         const visitedInList = new Set<number>();
@@ -270,29 +309,36 @@ function detectAdjacencyListGraphs(
           if (visitedInList.has(currBlockId)) break; // cycle protection
           visitedInList.add(currBlockId);
 
-          const block: HeapBlock | undefined = heapMap.get(currBlockId);
+          const block = heapMap.get(currBlockId);
           if (!block) break;
-          // Slot 0: vertex index or target
-          const targetSlotVal = block.values[0];
-          let targetIndex: number | null = null;
-          if (targetSlotVal && targetSlotVal.kind === "scalar" && typeof targetSlotVal.value === "number") {
-            targetIndex = targetSlotVal.value;
-          }
+
+          // Generalized slot extraction: find scalar target index, optional weight, and next pointer
+          const scalarSlots = block.values.filter(
+            (v): v is ExecutionValue & { kind: "scalar" } =>
+              v.kind === "scalar" && typeof v.value === "number",
+          );
+          const pointerSlots = block.values.filter(
+            (v): v is ExecutionValue & { kind: "pointer" } => v.kind === "pointer",
+          );
+
+          const targetIndex = scalarSlots.length > 0 ? scalarSlots[0].value : null;
+          const weight = scalarSlots.length > 1 ? scalarSlots[1].value : undefined;
 
           if (targetIndex !== null && targetIndex >= 0 && targetIndex < N) {
             if (i === targetIndex) hasSelfLoops = true;
+            adjOut[i].push(targetIndex);
             edges.push({
-              id: `e_${i}_${targetIndex}_${edgeCount++}`,
-              source: `v_${i}`,
-              target: `v_${targetIndex}`,
+              id: `e_${varName}_${i}_${targetIndex}_${edgeCount++}`,
+              source: `${varName}_v_${i}`,
+              target: `${varName}_v_${targetIndex}`,
               directed: true,
-              metadata: { listNodeId: currBlockId },
+              label: weight !== undefined && weight !== 1 ? `${weight}` : undefined,
+              metadata: { listNodeId: currBlockId, ...(weight !== undefined ? { weight } : {}) },
             });
           }
 
-          // Slot 1: next pointer
-          const nextVal: ExecutionValue | undefined = block.values[1];
-          if (nextVal && nextVal.kind === "pointer" && nextVal.target && nextVal.target.space === "heap") {
+          const nextVal = pointerSlots[0];
+          if (nextVal && nextVal.target && nextVal.target.space === "heap") {
             currBlockId = nextVal.target.id;
           } else {
             currBlockId = null;
@@ -301,7 +347,32 @@ function detectAdjacencyListGraphs(
       }
     }
 
-    // Must have at least some nodes or edges to qualify
+    // Conservative check: weak keywords (e.g. "list", "head") require at least one valid edge
+    if (hasWeakKeyword && !hasStrongKeyword && edges.length === 0) {
+      continue;
+    }
+
+    // Detect directed cycles using 3-color DFS
+    let hasCycles = hasSelfLoops;
+    if (!hasCycles) {
+      const visitState = new Array<number>(N).fill(0);
+      const dfsCycle = (u: number): boolean => {
+        visitState[u] = 1;
+        for (const v of adjOut[u]) {
+          if (visitState[v] === 1) return true;
+          if (visitState[v] === 0 && dfsCycle(v)) return true;
+        }
+        visitState[u] = 2;
+        return false;
+      };
+      for (let i = 0; i < N; i++) {
+        if (visitState[i] === 0 && dfsCycle(i)) {
+          hasCycles = true;
+          break;
+        }
+      }
+    }
+
     if (nodes.length >= 2) {
       models.push({
         id: `adjlist:${varName}`,
@@ -315,6 +386,7 @@ function detectAdjacencyListGraphs(
           variableName: varName,
           vertexCount: N,
           hasSelfLoops,
+          hasCycles,
         },
       });
     }

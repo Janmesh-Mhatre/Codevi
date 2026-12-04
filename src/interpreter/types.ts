@@ -3,7 +3,7 @@ import type { Scope } from "./scope";
 import type { Address, MemoryModel } from "../memory/memory";
 import type { CValue } from "./values";
 import type { ScanfSpecifier } from "../stdlib/stdio";
-import type { CType, CPointerType, CStructPointee } from "./values";
+import type { CType, CPointerType, CStructPointee, CFunctionPointerType } from "./values";
 
 // ---------------------------------------------------------------------------
 // Phase 6.2: Struct type system — used by the interpreter to track struct
@@ -16,8 +16,8 @@ import type { CType, CPointerType, CStructPointee } from "./values";
  * (see sizeOfType in memory.ts). */
 export interface StructFieldDefinition {
   name: string;
-  /** The field's C type — a primitive type, a pointer type, or a struct pointee. */
-  type: CType | CPointerType | CStructPointee;
+  /** The field's C type — a primitive type, a pointer type, a struct/union pointee, or a function pointer. */
+  type: CType | CPointerType | CStructPointee | CFunctionPointerType;
   /** Zero-based slot index within the struct's contiguous storage. */
   slotOffset: number;
   /** Codevi's simulated byte size for this field. */
@@ -40,6 +40,17 @@ export interface StructDefinition {
   slotCount: number;
   /** Codevi's simulated total byte size (sum of field byte sizes). */
   byteSize: number;
+  /** P2.4: true when this aggregate is a C union (all members share slotOffset 0). */
+  isUnion?: boolean;
+}
+
+/** P2.1: A typedef alias entry registered in Scope. */
+export interface TypedefDefinition {
+  name: string;
+  type: CType | CPointerType | CStructPointee | CFunctionPointerType | "void";
+  arraySize?: number;
+  dimensions?: number[];
+  pointerDimensions?: number[];
 }
 
 /**
@@ -158,6 +169,8 @@ export interface InterpreterStep {
   structDefs?: Record<string, StructDefinition>;
   /** P0.5D: names of global variables that are struct instances. */
   globalStructVarNames?: string[];
+  /** P2.4: active member per union base address (e.g. "S001" -> "number"). */
+  activeUnionMembers?: Record<string, string>;
 }
 
 /** Thrown for anything the interpreter genuinely cannot make sense of —
@@ -211,7 +224,6 @@ const KNOWN_LIBRARY_FUNCTIONS = new Set([
   "strcpy",
   "strcmp",
   "memset",
-  "memcpy",
 ]);
 
 export function isKnownLibraryFunction(name: string): boolean {

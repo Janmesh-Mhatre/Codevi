@@ -12,6 +12,7 @@ export type ExecutionStatus = "idle" | "preparing" | "running" | "paused" | "wai
 export type ExecutionValue =
   | { kind: "scalar"; type: string; value: number }
   | { kind: "pointer"; type: string; target: Address | null; structValues?: ExecutionValue[] }
+  | { kind: "function-pointer"; type: string; functionName: string | null }
   | { kind: "array"; type: string; address: Address; length: number; values: ExecutionValue[]; dimensions?: number[] };
 
 /** Phase 6.1: one resolved memory access from a single execution step.
@@ -107,6 +108,8 @@ export interface ExecutionStep {
   globalStructVarNames?: string[];
   /** P0.5D: per-allocation slot initialization flags keyed by formatted base address (e.g. "S001"). */
   initializedSlots?: Record<string, boolean[]>;
+  /** P2.4: active member per union base address (e.g. "S001" -> "number"). */
+  activeUnionMembers?: Record<string, string>;
 }
 
 /** Phase 6: one pointer’s relationship to its target. */

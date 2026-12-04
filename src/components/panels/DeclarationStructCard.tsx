@@ -16,7 +16,9 @@ function formatFieldType(field: StructFieldDefinition): string {
       ? field.type
       : field.type.kind === "struct"
         ? `struct ${field.type.name}`
-        : `${formatCTypeName(field.type.pointee)} *`;
+        : field.type.kind === "function-pointer"
+          ? "fn (*)(...)"
+          : `${formatCTypeName(field.type.pointee)} *`;
   if (field.dimensions && field.dimensions.length > 0) {
     return `${base}${field.dimensions.map((d) => `[${d}]`).join("")}`;
   }
@@ -26,9 +28,10 @@ function formatFieldType(field: StructFieldDefinition): string {
   return base;
 }
 
-function formatCTypeName(t: StructFieldDefinition["type"]): string {
+function formatCTypeName(t: StructFieldDefinition["type"] | "void"): string {
   if (typeof t === "string") return t;
   if (t.kind === "struct") return `struct ${t.name}`;
+  if (t.kind === "function-pointer") return "fn (*)(...)";
   return `${formatCTypeName(t.pointee)} *`;
 }
 
@@ -370,7 +373,7 @@ export function StructInstanceCard({
           <span className="text-[10px] text-fg-muted">@{addrStr}</span>
         </div>
         <span className="rounded bg-accent/15 px-1.5 py-0.5 text-[10px] font-medium text-accent">
-          struct {structName}
+          {def?.isUnion ? "union" : "struct"} {structName}
         </span>
       </div>
 
@@ -451,7 +454,7 @@ export function StructArrayCard({
                   <span className="text-[10px] text-fg-muted">@{formatAddress(elemAddr)}</span>
                 </div>
                 <span className="rounded bg-accent/15 px-1 py-0.5 text-[10px] text-accent">
-                  struct {structName}
+                  {def?.isUnion ? "union" : "struct"} {structName}
                 </span>
               </div>
               {def ? (
